@@ -87,16 +87,15 @@ working in every language.
     inside `Connect`, so a handler added afterwards never runs at all.
   The Nim and Go SDKs also watch connection health: a bus unhealthy past
   `NIF_RECONNECT_GRACE_S` (default 180 s) triggers a **re-attach** (re-resolve
-  the URL — `NIF_NATS_URL` then the root's `var/nats-url`, never a well-known
-  port — validate the candidate's root before subscribing, redial, rebuild every
-  subscription, re-publish `reg.publish`) instead of leaving the component alive
-  but deaf. A component that defers its announce (the Go SDK's `DeferAnnounce`,
-  e.g. `mcp-bridge`) must register
+  the URL, redial, rebuild every subscription, re-publish `reg.publish`) instead
+  of leaving the component alive but deaf. A component that defers its announce
+  (the Go SDK's `DeferAnnounce`, e.g. `mcp-bridge`) must register
   `onReattached` / `OnReattached` to re-publish its own contract on the fresh
   connection; a Go client that must reconcile durable state after *any*
   recovered connection (a short reconnect included) registers `OnReconnected`.
-  The
-  TypeScript SDK does not re-attach yet.
+  The TypeScript SDK does the same with a periodic `flush()` probe and the
+  same `NIF_RECONNECT_GRACE_S`, and exposes `onReattached` for components that
+  defer their own announce — all three SDKs now cover a bus outage.
 - **An external runtime the harness must own gets a launcher component,
   enabled by a spawn record — never a manifest autostart.** `von` (the Python
   decision runtime behind `jev`) is the worked example: built by `make build`
@@ -278,8 +277,9 @@ working in every language.
   one-time copy performed before the child's runner exists, so there is no
   concurrent writer for that session id and no lost-update window. The copy
   site states the exception in a comment. Everything else about the fork is
-  append-only and derived: provenance (`sessionmeta.fork`), the balanced
-  contiguous-from-0 cut, no usage/summary/error/toolset carry-over.
+  append-only and derived: provenance (`sessionmeta.fork`), replayable
+  completed turns even after an interrupted turn, no usage/summary/error/
+  toolset carry-over.
 
 ## Commands
 

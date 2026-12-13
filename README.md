@@ -17,10 +17,11 @@ home.
   removes components mid-conversation — no teardown code, no leaked
   children. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - **Batteries included.** `fabric` (programmable tool calls), `agent`/`expert`
-  (subagents and an advisory peer), `git`, `mcp`, `lsp`, `repomap` (Aider's
-  tree-sitter + PageRank port), `skills`, `plugins`, `processes`,
-  `observe`/`logfile` — work other harnesses leave to plugins. See the
-  [shipped components](docs/MANUAL.md#shipped-components).
+  (subagents and an advisory peer), `git` (inspection plus the worktree/merge
+  verbs), `memory` (durable facts scoped per repository), `mcp`, `lsp`,
+  `repomap` (Aider's tree-sitter + PageRank port), `skills`, `plugins`,
+  `config`, `processes`, `observe`/`logfile` — work other harnesses leave to
+  plugins. See the [shipped components](docs/MANUAL.md#shipped-components).
 - **Opt-in experiments stay opt-in.** `jev` (advisory discovery over a local
   decision model) ships in the manifest as an inert on-demand advisor, and its
   runtime is a supervised launcher you enable with a spawn record — no
@@ -31,12 +32,27 @@ home.
   ChatGPT/Claude subscription OAuth and a models.dev-backed catalog. See
   [providers](docs/MANUAL.md#provider-registry-provider) and the
   [model catalog](docs/MANUAL.md#model-catalog-models).
+- **Sibling worktrees as a first-class workflow.** `git_worktree add|remove|prune`
+  plus `git_merge_preview`/`git_merge`/`git_commit`, a durable ownership ledger,
+  per-conversation isolation and peer-fork provenance — so an experiment runs in
+  its own checkout and closes back into the conversation that started it. See the
+  [worktree tutorial](docs/WORKTREES-TUTORIAL.md).
 - **Progressive tool disclosure.** A small, frozen direct toolset; everything
   else is one `discover`/`invoke` away, appended as history instead of prompt
   bloat. See [MANUAL](docs/MANUAL.md#progressive-tool-discovery).
 - **The human stays in the loop.** Approval-gated tools with manifest digests
   and a per-conversation `ask`/`auto` mode; with no human reachable the call
   is denied, never silently allowed. See [approvals](docs/MANUAL.md#approvals).
+- **Optional command containment, honestly labelled.** An opt-in Linux shell
+  guard runs `bash` under bubblewrap at one of two reaches — `compat` (host
+  readable, writes confined) or `strict` (workspace and approved roots only) —
+  and a per-conversation sandbox policy (human-only, revisioned, inherited at
+  birth) makes a foreground `bash` call strict with its deny patterns masked.
+  The in-process file tools (`read`, `edit`, `write`, `replace_across`,
+  `undo_last_edit`, `grep`, `files`) enforce the same policy; the readback keeps
+  `enforced: false` for the conversation as a whole and names the
+  `{filesystem, shell}` seams. See
+  [shell guard and read masks](docs/MANUAL.md#shell-guard-and-read-masks).
 - **Polyglot.** Mostly Nim and Go, but no component is bound to a language:
   SDKs for Nim, Go and TypeScript, and an in-tree bash demo (`examples/dialog`)
   with no SDK at all. See [ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -52,12 +68,12 @@ home.
   in `var/` (SQLite by default) and the harness runs its own NATS bus, with
   no central service. See [layout](docs/MANUAL.md#layout-of-a-running-system).
 
-The current release is [v0.5.0](https://github.com/gokr/niffler/releases/tag/v0.5.0).
+The current release is [v0.7.0](https://github.com/gokr/niffler/releases/tag/v0.7.0).
 See [CHANGELOG.md](CHANGELOG.md) for changes since that release.
 
 ## Quick start
 
-Requirements: Nim 2.2.12+ and Go. `make setup` installs those and the other
+Requirements: Nim 2.4.2+ and Go. `make setup` installs those and the other
 platform prerequisites (Ubuntu/macOS) plus the Nimble dependencies and
 ripgrep (the bus-contract tests shell out to `rg`; the `grep` component itself
 degrades to an actionable error without it). Node.js 20+
@@ -67,20 +83,24 @@ npm-based MCP servers. Niffler uses the pure-Nim
 installation is needed, and the bus itself is the `nats-server` this repo
 builds into `var/bin` — never an external install.
 
-For a one-line install, `scripts/bootstrap.sh` finds or creates the clone,
-installs the prerequisites, then runs `make setup`, `make release` and
-`make install-tui`:
-`curl -fsSL https://raw.githubusercontent.com/gokr/niffler/main/scripts/bootstrap.sh | bash`.
-The steps below are the manual development setup (`make build` produces
-debug binaries; the installer uses optimized release binaries).
+For the one-line install:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gokr/niffler/main/scripts/bootstrap.sh | bash
+```
+
+Add your provider settings to the checkout’s `.env`, then run `niffler-tui`.
+Bootstrap builds optimized binaries once and installs the TUI and PATH
+wrappers. Use `--server` for a headless build without wrappers or the TUI.
+
+For development, build debug binaries instead:
 
 ```bash
 git clone https://github.com/gokr/niffler.git
 cd niffler
 make setup                    # Ubuntu/macOS prerequisites and Nimble deps
 cp .env.example .env          # add an LLM API key; edit other settings as needed
-make build                    # core + components (no UI toolchain)
-make install-tui              # PATH entries + the niffler-tui terminal client
+make install-tui              # builds debug binaries and installs the chat client
 niffler-tui                   # terminal chat; boots this clone's harness
 ```
 
@@ -102,8 +122,11 @@ It is unmaintained right now and behind `niffler-tui`, so this harness neither
 builds, installs nor tests it (`make install-ui` is gone; `cli install
 gokr/niffler-ui` can still fetch it as a package if you want to poke at it).
 
-`make doctor` inspects prerequisites; `make down-here` stops only this clone's
-processes.
+`make doctor` reports prerequisites and optional capabilities. Use
+`make doctor-build` to check build prerequisites before compiling, or
+`make doctor-runtime` to check shipped and registered executables. The latter
+needs this checkout's live harness to verify the registry; it never starts or
+repairs anything. `make down-here` stops only this clone's processes.
 
 Testing is covered by the command table below: `make test` is the complete
 code gate; `make test-bench` covers the Node bench adapters separately.
@@ -129,16 +152,19 @@ desktop UI is a plugin (`gokr/niffler-ui`), so its own build targets live there.
 | `make test-server` | the bus-contract suite (each test owns a private NATS + `NIF_ROOT`) |
 | `make test-<name>` | one component's contract test, e.g. `make test-fetch` |
 | `make gotest` | Go unit tests and vet (`-race` where it matters) |
-| `make clean` | remove binaries/compiler caches only; preserve store, benchmarks and runtime data |
+| `make clean` | remove Make-owned binaries and compiler caches; preserve plugin binaries, store and runtime data |
 | `make help` / `make help-tests` / `make help-advanced` | grouped everyday, test and advanced commands |
 | `make stop` / `make stop-all` | stop this checkout / all checkouts (legacy: `down-here` / `down`) |
 | `make down` | stop stray harnesses, components and bus processes anywhere on the machine |
 | `make down-here` | the same, scoped to this checkout — bench worktrees and other clones survive |
 | `make recover` | stop everything, rebuild the shipped binaries, wipe spawned-component records, restart |
-| `make doctor` | check prerequisites and report what is missing |
+| `make doctor` | report prerequisites and optional capabilities |
+| `make doctor-build` | check build prerequisites without compiling anything |
+| `make doctor-runtime` | check shipped, installed-plugin and spawn executables (registry checks need this checkout's live harness) |
 | `make uninstall` | remove the installed PATH entries |
 | `make ram` | report the RAM of the running stacks (harness, components, bus, clients) |
 | `make install-jev` | install the Von runtime behind the optional `jev` advisor (~5.4 GB) |
+| `make install-embed` / `make embed-up` / `make embed-down` | optional local nomic embedder for `memory` (~107 MB, no Ollama) and its supervised launcher |
 | `make smoke` | legacy one-shot end-to-end script (prefer `make test`) |
 
 ### Chat commands (web UI and `niffler-tui`)
@@ -179,8 +205,8 @@ current feature status or historical design notes without mixing their roles.
   separate, and the invariants contributors must preserve.
 - [Features](docs/FEATURES.md) — the complete capability inventory (an
   index, not a reference).
-- [Open work](docs/PLAN.md) — write arbitration, sandbox and fleet status,
-  recommended next slices and acceptance gates.
+- [Open work](docs/PLAN.md) — write arbitration, sandbox, memory and fleet
+  status, recommended next slices and acceptance gates.
 - [Run9 Fleet acceptance](docs/FLEET_RUN9_ACCEPTANCE.md) — live model-driven
   installation, bounded remote tasks, restart verification and operating limits.
 - [Research index](docs/research/README.md) — design history and prior-art

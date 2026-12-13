@@ -37,6 +37,7 @@
 import std/[json, monotimes, os, sequtils, sets, strutils, tables, times]
 import natsnim
 import niffler/sdk
+import niffler/evidence
 import niffler/agentdefs
 import checkout
 
@@ -127,10 +128,17 @@ proc nextNoticeSeq(parent: string): int =
     discard
   inc result
 
-proc deliverNotice(notice: var JsonNode, immediate: bool) =
+proc deliverNotice(notice: var JsonNode, noticeId: string, immediate: bool) =
   ## Publish (steer lane) or leave pending (pull lane). Either way the record
   ## is already written; a failed publish degrades to the pull lane, which is
   ## why the publish is best-effort and never raises.
+  ##
+  ## The attempt is recorded on the record (`deliveredAt`/`deliveredVia`) but
+  ## it is NOT the delivery truth: a publish proves only that the runner's
+  ## queue may have taken the notice, which is why the payload also names the
+  ## durable `noticeId`. The runner acknowledges that id after the transcript
+  ## append commits, and only the ack retires the notice (docs/WIRE.md
+  ## "Settlement notices").
   if not immediate: return
   let parent = notice{"parent"}.getStr("")
   if parent.len == 0: return
@@ -141,6 +149,7 @@ proc deliverNotice(notice: var JsonNode, immediate: bool) =
     var payload = newJObject()
     payload["kind"] = %"subagent-settled"
     payload["parent"] = %parent
+    if noticeId.len > 0: payload["noticeId"] = %noticeId
     for f in ["jobId", "child", "status", "summary", "error", "replyBytes",
               "fullReplyIn"]:
       if notice{f} != nil:
@@ -200,6 +209,53 @@ proc tryWake(c: Component, parent, noticeSummary: string) =
   let env = callEnvelope("session", args, c.name)
   c.publishCall("svc.core.call", env)
 
+proc adjudicateSettlement(c: Component; child, reply: string;
+                          jobValue: JsonNode): tuple[text: string,
+                                                     contradicted: int,
+                                                     checked: int] =
+  ## Check a child's completion claim against the receipts the HOST kept
+  ## (issue #151). Returns the rendered block, the contradicted count and how
+  ## many claims were actually checkable.
+  ##
+  ## Never raises: adjudication is an addition to the settlement payload, never
+  ## a gate. A store or parse failure leaves the settlement exactly as it was
+  ## before this feature existed, which is the issue's compatibility
+  ## requirement — a parent must not lose a settlement because the evidence
+  ## ledger was unavailable.
+  result = (text: "", contradicted: 0, checked: 0)
+  if child.len == 0 or reply.len == 0: return
+  var receipts: seq[Receipt] = @[]
+  try:
+    # The component's own store read (the SDK's), not core's helper: a receipt
+    # is a plain store document, and the kind is the contract between the two.
+    for item in c.storeListAll("toolreceipt", child & ":", timeoutMs = 5000):
+      let raw = item.value
+      if raw == nil or raw.kind != JObject: continue
+      try: receipts.add parseReceipt(raw)
+      except ValueError: discard   # a malformed row is not evidence
+  except CatchableError:
+    return
+  # What the child's own surface could reach. The job record carries the frozen
+  # allowlist; an unconstrained child (no list) could reach anything it could
+  # see, so both classes are possible. This is what keeps a "you never wrote
+  # that" verdict honest: a child with no write tool is UNVERIFIED, not lying.
+  var writeCapable = true
+  var commandCapable = true
+  let tools = jobValue{"tools"}
+  if tools != nil and tools.kind == JArray and tools.len > 0:
+    writeCapable = false
+    commandCapable = false
+    for t in tools:
+      let name = t.getStr("")
+      if name in ["edit", "write", "replace_across", "undo_last_edit"]:
+        writeCapable = true
+      if name in ["bash", "builder"]:
+        commandCapable = true
+  let verdict = adjudicate(reply, receipts, writeCapable, commandCapable)
+  result.text = renderAdjudication(verdict)
+  result.contradicted = verdict.contradicted
+  result.checked = verdict.checked
+
 proc emitNotice(c: Component, jobId, parent, child, status,
                 reply, error: string) =
   ## The single writer of a settlement notice.
@@ -221,12 +277,50 @@ proc emitNotice(c: Component, jobId, parent, child, status,
     notice["summary"] = %replySummary(reply, reply.len)
   if error.len > 0:
     notice["error"] = %error
+  # Adjudicate the claim BEFORE the parent sees it (issue #151). The order is
+  # the contract: adjudicated verdict first, then the child's prose. A parent
+  # that reads the summary and stops should already know what did not check out.
+  #
+  # A prose-only or advisory child produces no text here and settles exactly as
+  # it did before this feature existed — `notice["check"]` simply stays absent.
+  block:
+    var jobValue: JsonNode = nil
+    try: jobValue = c.storeGet("agentjob", jobId).value
+    except CatchableError: discard
+    let check = adjudicateSettlement(c, child, reply, jobValue)
+    if check.text.len > 0:
+      notice["check"] = %check.text
+      notice["checkCounts"] = %*{"contradicted": check.contradicted,
+                                 "checked": check.checked}
+      if check.contradicted > 0:
+        # `false_completions` — the honest negative against which delegated
+        # work is read (issue #151, and the counter an eval harness consumes).
+        notice["falseCompletions"] = %check.contradicted
+      # ALSO on the job record, which is the durable surface: the notice is a
+      # push the parent may never see (idle past the wake budget, or a client
+      # that drains nothing), while `agent_status` — and any later reader of
+      # the job — must still find the verdict. Merged, never rebuilt: a
+      # concurrent writer may have added fields since the read above.
+      var merged = jobValue
+      if merged == nil or merged.kind != JObject:
+        try: merged = c.storeGet("agentjob", jobId).value
+        except CatchableError: merged = nil
+      if merged != nil and merged.kind == JObject:
+        merged["check"] = %check.text
+        merged["checkCounts"] = %*{"contradicted": check.contradicted,
+                                   "checked": check.checked}
+        if check.contradicted > 0:
+          merged["falseCompletions"] = %check.contradicted
+        try:
+          discard c.storePut("agentjob", jobId, merged, timeoutMs = 5_000)
+        except CatchableError:
+          discard
   try:
     let seqNo = nextNoticeSeq(parent)
     let id = parent & ":" & align($seqNo, 6, '0')
     discard c.storePut("agentnotice", id, notice, timeoutMs = 10_000)
     let midTurn = parentMidTurn(parent)
-    deliverNotice(notice, midTurn)
+    deliverNotice(notice, id, midTurn)
     if notice{"deliveredAt"} != nil:
       discard c.storePut("agentnotice", id, notice, timeoutMs = 10_000)
     elif wakeEnabled() and not wakeBudgetExhausted(c, parent):
@@ -418,69 +512,88 @@ type TurnBlock = tuple[start, stop: int]
   ## dangling user message) never closes — the in-flight turn is excluded,
   ## so the child never resumes with a dangling tool_call_id.
 
-proc balancedPrefixLen(msgs: seq[StoreItem]): int =
-  ## The length of the longest TRANSCRIPT PREFIX that replays as a valid
-  ## provider message list: every assistant tool_calls is answered by its
-  ## tool records before anything else, and no tool record is orphaned.
-  ## The seed is contiguous-from-0 (DSH-STEAL §3), so the FIRST invalid
-  ## record ends the forkable range — a crash left a dangling turn in the
-  ## middle, everything after it is unreachable without copying the
-  ## dangling tool_calls. summary/error records are not replayed
-  ## (loadStoredMessagesEx skips error; summaries are derivations) and are
-  ## neutral to validity.
-  result = 0
-  var pending = 0   # unanswered tool_calls in the open provider prefix
-  for i, item in msgs:
-    let role = item.value{"role"}.getStr("")
-    case role
-    of "assistant":
-      let tc = item.value{"tool_calls"}
-      if tc != nil and tc.kind == JArray and tc.len > 0:
-        inc pending, tc.len
-      elif pending > 0:
-        return i          # a closing assistant over unanswered tool_calls
-    of "tool":
-      if pending == 0:
-        return i          # orphaned tool record — prefix ends before it
-      dec pending
-    of "user":
-      if pending > 0:
-        return i          # unanswered tool_calls before the next turn
-    else:
-      discard             # summary/error: not replayed, validity-neutral
-    result = i + 1
-  # a prefix that ends with unanswered tool_calls is itself unbalanced —
-  # the dangling assistant must not be copied
-  if pending > 0:
-    var last = result
-    for i in countdown(msgs.len - 1, 0):
-      if msgs[i].value{"role"}.getStr("") == "assistant":
-        last = i
-        break
-    return last
-
 proc forkBlocks(msgs: seq[StoreItem]): seq[TurnBlock] =
-  ## Completed-turn blocks within the BALANCED prefix (a steer folds extra
-  ## user messages into the open block; the block closes only on an
-  ## assistant message with no tool_calls).
-  let limit = balancedPrefixLen(msgs)
+  ## Copy only replayable completed blocks. An interrupted block does not
+  ## hide later turns; resynchronize at a user record without inventing a
+  ## result for the lost call. User records may lack a turnId; a steer with
+  ## no outstanding calls stays in the open block.
+  ##
+  ## A TURN BOUNDARY IS NOT A REASON TO DROP WHAT FOLLOWS IT. The boundary
+  ## that matters here is a turn which ended WITHOUT a closing assistant
+  ## record: every round of it cancelled, so its tool results arrived but the
+  ## assistant-without-tool_calls that would close the block never did. That
+  ## block stays open, so the NEXT turn's first assistant carries a different
+  ## turnId and hits the boundary reset — which pointed at a user record the
+  ## scan had already passed, so `cur < 0` then skipped that turn's own opening
+  ## user message and every record after it. One cancelled turn made the whole
+  ## rest of a transcript unforkable. Measured on a real conversation (244
+  ## records, several completed turns): ZERO blocks, so `/worktree add --fork`
+  ## created its tree and then refused "nothing to fork: this conversation has
+  ## no completed turn yet" — the half-done state that must not be possible.
+  ##
+  ## The fix is one rule: at a boundary with NO call outstanding, resume at the
+  ## last user record seen since the open block started (that record is the new
+  ## turn's first one, so every earlier block keeps its span). With a call still
+  ## outstanding the boundary is the mid-tool-round corruption this scan exists
+  ## to exclude, and there a full reset stays correct.
   var cur = -1
-  for i in 0 ..< limit:
-    let role = msgs[i].value{"role"}.getStr("")
+  var turnId = ""
+  var pending = initHashSet[string]()
+  var lastUser = -1
+  for i, item in msgs:
+    let msg = item.value
+    let role = msg{"role"}.getStr("")
+    if role == "summary": continue
+    let id = msg{"turnId"}.getStr("")
+    if role == "error" or (role == "user" and pending.len > 0):
+      cur = -1
+      turnId = ""
+      pending.clear()
+      lastUser = -1
+    elif id.len > 0 and turnId.len > 0 and id != turnId:
+      if pending.len == 0 and lastUser > cur:
+        cur = lastUser   # a new turn opened before the last block closed
+        turnId = ""
+      else:
+        cur = -1         # mid-tool-round corruption: exclude it entirely
+        turnId = ""
+        pending.clear()
+        lastUser = -1
+    if role == "user" and cur < 0: cur = i
+    if cur < 0: continue
+    if id.len > 0: turnId = id
+    if role == "user": lastUser = i
     case role
-    of "user":
-      if cur < 0: cur = i
     of "assistant":
-      let tc = msgs[i].value{"tool_calls"}
-      if (tc == nil or tc.kind != JArray or tc.len == 0) and cur >= 0:
+      let tc = msg{"tool_calls"}
+      if pending.len > 0:
+        cur = -1
+      elif tc == nil or tc.kind == JNull or (tc.kind == JArray and tc.len == 0):
         result.add((cur, i + 1))
         cur = -1
-    else:
-      discard  # tool/summary/error records belong to the open block
+      elif tc.kind == JArray:
+        for call in tc:
+          let callId = call{"id"}.getStr("")
+          if callId.len == 0 or callId in pending:
+            cur = -1
+            break
+          pending.incl(callId)
+      else:
+        cur = -1
+    of "tool":
+      let callId = msg{"tool_call_id"}.getStr("")
+      if callId notin pending: cur = -1
+      else: pending.excl(callId)
+    of "user": discard
+    else: cur = -1
+    if cur < 0:
+      turnId = ""
+      pending.clear()
+      lastUser = -1
 
 proc forkHistory(parent, child: string; mode: string, lastK,
                  maxChars: int): tuple[ok: bool, error: string,
-                                       copied: int, uptoId: string] =
+                                       copied: int, uptoId: string, skipped: int] =
   ## Copy the caller's completed turns into the child's message log, under
   ## dense child-side ids, so its first request replays the inherited
   ## history plus the new task. OWNERSHIP EXCEPTION, deliberate and
@@ -494,11 +607,11 @@ proc forkHistory(parent, child: string; mode: string, lastK,
     msgs = comp.storeListAll("message", parent & ":")
   except CatchableError as e:
     return (false, "cannot read this conversation's history (store " &
-                   "unreachable): " & e.msg, 0, "")
+                   "unreachable): " & e.msg, 0, "", 0)
   let blocks = forkBlocks(msgs)
   if blocks.len == 0:
     return (false, "nothing to fork: this conversation has no completed " &
-                   "turn yet", 0, "")
+                   "turn yet", 0, "", 0)
   # Select blocks per the budget. The cut ALWAYS lands on block boundaries —
   # never mid-tool-round — and a selection that drops everything fails
   # closed rather than minting an empty child.
@@ -520,10 +633,10 @@ proc forkHistory(parent, child: string; mode: string, lastK,
     # blocks[i+1 .. ^1] fit; if even the last block did not, nothing fits
     if i + 1 > blocks.len - 1:
       return (false, "fork.maxChars " & $maxChars & " is smaller than the " &
-                     "last completed turn — nothing fits", 0, "")
+                     "last completed turn — nothing fits", 0, "", 0)
     keep = blocks[i + 1 .. ^1]
   else:
-    return (false, "unknown fork mode", 0, "")
+    return (false, "unknown fork mode", 0, "", 0)
   # Write the selected records under the child id. Per-message `usage` is
   # dropped (the child's token accounting is its own; copying the parent's
   # meters would lie twice), `summary`/`error` roles are skipped (a summary
@@ -533,7 +646,15 @@ proc forkHistory(parent, child: string; mode: string, lastK,
   # the replay is byte-faithful where it matters.
   var seqNo = 0
   var upto = ""
+  var skipped = 0
+  var next = if mode == "all": 0 else: keep[0].start
   for b in keep:
+    # Count gaps within the requested history, not the live tail or
+    # earlier history deliberately excluded by lastK/maxChars.
+    for j in next ..< b.start:
+      if msgs[j].value{"role"}.getStr("") notin ["summary", "error"]:
+        inc skipped
+    next = b.stop
     for j in b.start ..< b.stop:
       let src = msgs[j].value
       let role = src{"role"}.getStr("")
@@ -550,12 +671,12 @@ proc forkHistory(parent, child: string; mode: string, lastK,
                               rec, timeoutMs = 10_000)
       except CatchableError as e:
         return (false, "cannot seed the child's history (store " &
-                       "unreachable): " & e.msg, 0, "")
+                       "unreachable): " & e.msg, 0, "", 0)
       upto = msgs[j].id
   if seqNo == 0:
     return (false, "nothing to fork: the selection excluded every record",
-            0, "")
-  return (true, "", seqNo, upto)
+            0, "", 0)
+  return (true, "", seqNo, upto, skipped)
 
 proc agentMaxDepth(): int =
   ## The component-side mirror of core's NIF_AGENT_MAX_DEPTH (default 1).
@@ -674,13 +795,15 @@ proc prepareChild(parentSession, task, model: string;
   # supported order.
   var forkCopied = 0
   var forkUpto = ""
+  var forkSkipped = 0
   if forkMode.len > 0:
-    let (ok, err, copied, upto) = forkHistory(parentSession, child,
+    let (ok, err, copied, upto, skipped) = forkHistory(parentSession, child,
                                               forkMode, forkK, forkChars)
     if not ok:
       return (false, err, "", "", 0, "")
     forkCopied = copied
     forkUpto = upto
+    forkSkipped = skipped
   # prepare the runner directly (core's session tool would stash mid-turn)
   var prep: JsonNode
   try:
@@ -697,7 +820,7 @@ proc prepareChild(parentSession, task, model: string;
   if supervised: meta["parent"] = %parentSession
   if forkCopied > 0:
     meta["fork"] = %*{"source": parentSession, "uptoId": forkUpto,
-                      "copied": forkCopied}
+                      "copied": forkCopied, "skipped": forkSkipped}
     # Provenance grants NO supervision authority. A supervised fork carries
     # both edges; a human's peer fork carries origin only. Never rewrite it.
     let tree = checkoutShape(workspace)
@@ -1523,7 +1646,7 @@ let statusSchema = toolSchema(%*{
   "jobId": {"type": "string", "description": "Job id returned by agent_spawn"}
 }, required = @["jobId"],
    description = "Non-blocking lookup of a background subagent job: returns its durable status (running/done/failed/stopped/stopping), session id, and — when terminal — the final reply or error. Does not wait; use agent_wait for that.")
-statusSchema["x-harness"] = %*{"onDemand": true}
+statusSchema["x-harness"] = %*{"onDemand": true, "writes": {"none": true}}
 discard comp.tool("agent_status", statusSchema,
   proc(c: Component, toolArgs: JsonNode): JsonNode =
     let jobId = toolArgs{"jobId"}.getStr("")
@@ -1535,6 +1658,29 @@ discard comp.tool("agent_status", statusSchema,
       # the live catalog and the child transcript before it is reported
       let resolved = resolveStale(jobId, value)
       if resolved != nil: value = resolved
+      # The verdict is re-derived on demand (issue #151): a parent that drained
+      # the notice, or never saw it because it was idle past the wake budget,
+      # still gets the check — and the job record keeps `falseCompletions`, so
+      # the count is durable without a second writer.
+      block:
+        let child = value{"sessionId"}.getStr("")
+        let reply = value{"reply"}.getStr("")
+        if value{"check"}.getStr("").len == 0 and child.len > 0 and
+            reply.len > 0:
+          let check = adjudicateSettlement(c, child, reply, value)
+          if check.text.len > 0:
+            value["check"] = %check.text
+            value["checkCounts"] = %*{"contradicted": check.contradicted,
+                                      "checked": check.checked}
+            if check.contradicted > 0:
+              value["falseCompletions"] = %check.contradicted
+            if resolved == nil:
+              # Persist once, best-effort, so a later poll does not redo the
+              # work and the count survives this component's death.
+              try:
+                discard c.storePut("agentjob", jobId, value, timeoutMs = 5_000)
+              except CatchableError:
+                discard
       return okResult(value)
     except StoreNotFoundError:
       return errResult("unknown job '" & jobId & "'", code = "not-found")
@@ -1547,7 +1693,8 @@ let waitSchema = toolSchema(%*{
                 "description": "Give up waiting after this many ms (default 600000)"}
 }, required = @["jobId"],
    description = "Block until a background subagent job reaches a terminal state (done/failed/stopped) and return its durable result — including for jobs that finished long ago (late waits read the store). Terminal states carry the child's final reply, or the failure reason for failed jobs.")
-waitSchema["x-harness"] = %*{"timeoutMs": 900_000, "onDemand": true}
+waitSchema["x-harness"] = %*{"timeoutMs": 900_000, "onDemand": true,
+                           "writes": {"none": true}}
 discard comp.tool("agent_wait", waitSchema,
   proc(c: Component, toolArgs: JsonNode): JsonNode =
     let jobId = toolArgs{"jobId"}.getStr("")
@@ -1585,7 +1732,7 @@ let stopSchema = toolSchema(%*{
   "jobId": {"type": "string", "description": "Job id returned by agent_spawn"}
 }, required = @["jobId"],
    description = "Cancel a running background subagent job: aborts its in-flight LLM request and ends the child turn (between tool rounds, promptly after the current tool returns). The job's terminal record says \"stopped\" — the reply, if any, is kept. Re-calling is harmless; stopping an already-terminal job just returns the record.")
-stopSchema["x-harness"] = %*{"onDemand": true}
+stopSchema["x-harness"] = %*{"onDemand": true, "writes": {"none": true}}
 discard comp.tool("agent_stop", stopSchema,
   proc(c: Component, toolArgs: JsonNode): JsonNode =
     let jobId = toolArgs{"jobId"}.getStr("")
@@ -1749,11 +1896,14 @@ discard comp.tool("agent_ask", askSchema,
 
 let noticesSchema = toolSchema(%*{
   "session": {"type": "string",
-               "description": "Conversation to drain (defaults to the calling one)"},
+               "description": "Conversation to read notices for (defaults to the calling one)"},
   "peek": {"type": "boolean",
-            "description": "Report pending notices without marking them delivered"}
-}, description = "Drain the pending settlement notices for a conversation: one entry per background child that finished, was stopped, or failed. Each entry carries jobId, the child session id, a bounded summary of the child's final reply, how many bytes the full reply has, and where to get the rest (agent_status {jobId}). Notices are delivered automatically while your turn is running; this drains the ones that arrived while you were idle. Draining marks them delivered — pass peek to look without consuming.")
-noticesSchema["x-harness"] = %*{"onDemand": true, "sessionId": true}
+            "description": "Accepted for compatibility: reading never consumes. Retire notices with ack instead"},
+  "ack": {"type": "string",
+           "description": "Retire ONE notice by its noticeId, after the transcript append that folded it committed"}
+}, description = "Read the pending settlement notices for a conversation — one entry per background child that finished, was stopped, or failed. Each entry carries a noticeId, jobId, the child session id, a bounded summary of the child's final reply, how many bytes the full reply has, and where to get the rest (agent_status {jobId}). Notices are delivered automatically while your turn is running; the pull drain reads the ones that arrived while you were idle. Reading never consumes: a notice stays pending until the caller acknowledges it with ack after committing it to the conversation (the runner does this itself).")
+noticesSchema["x-harness"] = %*{"onDemand": true, "sessionId": true,
+                              "writes": {"none": true}}
 discard comp.tool("agent_notices", noticesSchema,
   proc(c: Component, toolArgs: JsonNode): JsonNode =
     var target = toolArgs{"session"}.getStr("")
@@ -1761,26 +1911,35 @@ discard comp.tool("agent_notices", noticesSchema,
       target = toolArgs{"__session"}{"session"}.getStr("")
     if target.len == 0:
       return errResult("agent_notices needs a session (no live session context)")
-    let peek = toolArgs{"peek"}.getBool(false)
+    let ack = toolArgs{"ack"}.getStr("")
     var pending = newJArray()
     try:
       for item in c.storeList("agentnotice", target & ":", 1000, 10_000):
         let value = item.value
-        if value{"deliveredAt"} != nil: continue
-        pending.add(value)
-        if peek: continue
-        var delivered = value
-        delivered["deliveredAt"] = %epochTime()
-        delivered["deliveredVia"] = %"pull"
-        try:
+        if ack.len > 0 and item.id == ack:
+          # Retire it: the caller has committed the notice to the transcript.
+          # `deliveredVia` records which lane actually delivered it; a notice
+          # acknowledged without a publish attempt is the pull lane.
+          var delivered = value
+          delivered["deliveredAt"] = %epochTime()
+          if delivered{"deliveredVia"} == nil:
+            delivered["deliveredVia"] = %"pull"
+          delivered["ackedAt"] = %epochTime()
           discard c.storePut("agentnotice", item.id, delivered,
                              timeoutMs = 10_000)
-        except CatchableError:
-          # cannot mark it: report it anyway rather than hiding it, and let
-          # the next drain try again (at-least-once, never silently lost)
-          discard
+          continue
+        if value{"ackedAt"} != nil: continue
+        # NOT `deliveredAt`: that field records a publish ATTEMPT (the steer
+        # lane), and a publish the runner never folded must not hide the
+        # record. Only an ack, sent after the append committed, retires it.
+        # The id is part of the answer: it is the handle ack takes, and the
+        # same id the steer payload carried, so one notice cannot be folded
+        # twice by the two lanes.
+        var entry = value
+        entry["noticeId"] = %item.id
+        pending.add(entry)
       return okResult(%*{"session": target, "notices": pending,
-                         "count": pending.len, "peek": peek})
+                         "count": pending.len, "ack": ack, "peek": true})
     except CatchableError as e:
       return errResult("cannot read notices (store unreachable): " & e.msg))
 
@@ -1812,7 +1971,8 @@ let listSchema = toolSchema(%*{
   "sessionId": {"type": "string",
                 "description": "Read-only UI override for the parent conversation; normal model calls omit it and use injected session context"}
 }, description = "List your subagent children by durable session id, with what each is doing. Entries carry the child session id, its status, the jobId of its last activation, and the task it was given. Status is running (working right now), idle (resident between turns), or ready (exists in storage only — resumable, NOT finished and not a result waiting to be collected). Use it to remember which children you started and to decide how to reach one: agent_steer for a running turn, agent_wait/agent_status for a job's result, agent_spawn/agent_run with session to give it more work. You are told when a child settles (see the settlement notices), so this is for orientation, not for polling.")
-listSchema["x-harness"] = %*{"onDemand": true, "sessionId": true}
+listSchema["x-harness"] = %*{"onDemand": true, "sessionId": true,
+                           "writes": {"none": true}}
 discard comp.tool("agent_list", listSchema,
   proc(c: Component, toolArgs: JsonNode): JsonNode =
     var caller = toolArgs{"__session"}{"session"}.getStr("")
@@ -2064,8 +2224,9 @@ discard comp.tool("agent_fork", peerForkSchema,
       let pinned = c.request("core", "session", selection, 60_000)
       if pinned{"error"} != nil: return errResult($pinned{"error"})
     except CatchableError as e: return errResult(e.msg)
+    let meta = c.storeGet("sessionmeta", prep.child).value
     return okResult(%*{"sessionId": prep.child, "cwd": cwd,
-      "origin": c.storeGet("sessionmeta", prep.child).value{"origin"},
+      "origin": meta{"origin"}, "fork": meta{"fork"},
       "checkpointCopied": false,
       "detail": "Completed raw history copied; compaction checkpoints are not copied."}))
 

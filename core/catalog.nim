@@ -138,14 +138,27 @@ proc newCatalog*(nc: NatsConnection): Catalog =
         "deep": {"type": "boolean", "description": "Thorough mode: components run live end-to-end probes (lsp boots every configured language server). Slower — minutes are normal"},
         "ask": {"type": "boolean", "description": "After producing the report, ask the conversation's LLM to interpret it. The report is appended as a user message; default false"}
       },
-      "x-harness": {"onDemand": true}
+      # The tool's own transport budget, and deliberately generous. The fan-out
+      # is SEQUENTIAL (core serves one call at a time) with a per-component
+      # timeout, so a quick pass can legitimately take 10s per component and a
+      # deep pass 120s (lsp boots every configured language server). Declaring
+      # it is what makes the number discoverable: catalog {op: components}
+      # publishes it as toolTimeouts, and a client that awaits this call
+      # directly — a slash command is exactly that — must wait for it instead
+      # of applying the control-plane norm. Without it, `/doctor` reported
+      # "core.doctor: context deadline exceeded" after 10s while core was still
+      # collecting self tests, which reads as a broken doctor.
+      "x-harness": {"onDemand": true, "timeoutMs": 240000}
     }))
-  coreReg.slash.add(SlashCommand(name: "doctor", component: "core", tool: "doctor",
-    description: "Health report: core probes (store, llm/provider, systemprompt, catalog) plus a self-test fan-out to every component that registers one",
-    params: @[SlashParam(name: "deep", kind: "bool",
-                         description: "Live probes — boots every configured language server"),
-             SlashParam(name: "ask", kind: "bool",
-                         description: "Ask the LLM to interpret the report")]))
+  # NO slash declaration for `doctor`, deliberately. niffler-tui hosts it as a
+  # built-in (/doctor), and a declaration with the same name would be shadowed
+  # silently (docs/WIRE.md: built-ins win) — dead weight nobody can see. The
+  # component-side surface earns its place only when it adds something a
+  # built-in does not: parsing the command line, completing an argument from a
+  # tool, and working in a UI that has no builtin. `/doctor` does none of that
+  # (two booleans, one render), so the builtin is the whole surface. Its
+  # `x-harness.timeoutMs` and its description are what a client needs — both
+  # live on the tool above.
   coreReg.tools.add(ToolReg(name: "prompt_preview", component: "core",
     schema: %*{
       "type": "object",
@@ -174,7 +187,7 @@ proc newCatalog*(nc: NatsConnection): Catalog =
         "sessionId": {"type": "string",
                       "description": "Conversation id (conv-*). Omit or leave empty to report the current session"}
       },
-      "x-harness": {"onDemand": true, "effect": "read"}
+      "x-harness": {"onDemand": true, "effect": "read", "replay": "safe"}
     }))
   coreReg.tools.add(ToolReg(name: "discover", component: "core",
     schema: %*{
@@ -190,7 +203,7 @@ proc newCatalog*(nc: NatsConnection): Catalog =
       # ONLY the effect is declared: discover is a DIRECT tool (no onDemand),
       # and adding onDemand here would drop it from every conversation's frozen
       # toolset — a different, much larger change than this fix.
-      "x-harness": {"effect": "read"},
+      "x-harness": {"effect": "read", "replay": "safe"},
       "description": "Find capabilities: no query lists component routing hints; component lists tool summaries. For exact schemas use discover {tools:[name]}, then invoke.",
       "properties": {
         "query": {"type": "string", "description": "Case-insensitive keywords (word-AND)"},
@@ -288,7 +301,7 @@ proc newCatalog*(nc: NatsConnection): Catalog =
         "after": {"type": "string"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
       },
-      "x-harness": {"hidden": true, "effect": "read"}
+      "x-harness": {"hidden": true, "effect": "read", "replay": "safe"}
     }))
   coreReg.tools.add(ToolReg(name: "admission_get", component: "core",
     schema: %*{
@@ -299,7 +312,7 @@ proc newCatalog*(nc: NatsConnection): Catalog =
         "key": {"type": "string", "description": "The requester-chosen admission key, exactly as submitted"}
       },
       "required": ["session", "key"],
-      "x-harness": {"onDemand": true, "effect": "read"}
+      "x-harness": {"onDemand": true, "effect": "read", "replay": "safe"}
     }))
   coreReg.tools.add(ToolReg(name: "session_prepare", component: "core",
     schema: %*{

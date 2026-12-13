@@ -72,7 +72,10 @@ stopping"; [WIRE.md](WIRE.md) "Lifecycle".
 - Bus bootstrap: core spawns the bundled `nats-server` build when no bus is
   configured, at an 8 MiB `max_payload`, and writes `var/nats-url` /
   `var/nats-monitor-url`. The bundled `var/bin/nats-server` is the only bus
-  used; a missing binary is an error naming `make build`.
+  used; a missing binary is an error naming `make build`. A spawned bus is
+  supervised: if it dies, core respawns it on the same client port and
+  rewrites `var/nats-url` / `var/nats-monitor-url` / `var/nats-pid` so
+  children re-attach; an attached or remote bus is never touched.
 - Home-bus claiming vs. explicit attach: environment URL → `.env` home bus →
   the well-known port; identity-checked adoption of only a core serving *this*
   root; loud yield to a foreign core or bare NATS server; isolated random bus
@@ -91,7 +94,10 @@ stopping"; [WIRE.md](WIRE.md) "Lifecycle".
   and bounded timestamp/PID/root identity evidence in the rotating core log.
 - Dispatch seam: routing by bare tool name, workspace and session context
   injection, timeouts, approval, hidden/on-demand filtering, parallel fan-out,
-  effect classification, delegation-depth guard, nested-call leases.
+  effect classification, delegation-depth guard, nested-call leases. An
+  in-flight call whose component loses its last live replica fails fast with
+  a `[component-exited]` result instead of waiting out the tool cap; a slow
+  but registered component keeps its full timeout.
 - Core's own tools: `session` (hidden), `session_prepare`, `spawn`, `kill`,
   `remove`, `catalog`, `status`, `doctor`, `prompt_preview`, `session_info`,
   `context_status`, `discover`, `invoke`, `profile`, `ui` (hidden),
@@ -166,6 +172,11 @@ harnesses — plus [MANUAL.md](MANUAL.md) "Context window" and the design record
 - Replaceable compaction seam (`NIF_COMPACTION_TOOL`): versioned contract,
   paged snapshots, candidate validation, strict-reduction check, atomic
   `expectRev` commit, runner-owned `checkpoint-v1` rendering.
+- Durable objective record (`goal` component): the objective, constraints and
+  acceptance criteria kept outside the summarized span, appended as history
+  (never a frozen-prefix rebuild), restated verbatim after compaction or trim,
+  and cited word-for-word in a checkpoint's `objective`; declared, never
+  inferred, and optional — its absence costs the citation, not the turn.
 - Explicit compaction outcomes — unavailable / failed / declined / invalid /
   stale — none of which silently degrades to lossy trim.
 - Durable context projection with generations and a trim watermark honored on
@@ -223,7 +234,9 @@ See [MANUAL.md](MANUAL.md) "Shipped components" (the per-component reference).
 
 - `bash` — general shell execution: process-group leader, timeout and exit-code
   contract, combined output with caps and spill files, heredoc handling,
-  background hand-off, cancellation.
+  background hand-off, cancellation, and the live turn's resolved provenance
+  (`NIF_SESSION_ID`, `NIF_MODEL`, `NIF_PROVIDER`, `NIF_REASONING_LEVEL`) exported
+  into the command's environment.
 - `processes` — owned long-running commands: start, incremental poll (filter
   and tail), kill the group, list; spool files, process cap, crash-safe
   registry sweep, and durable exit notices pushed to the owning conversation.
@@ -311,7 +324,8 @@ See [MANUAL.md](MANUAL.md) "Shipped components" (the per-component reference).
 - `skills` — Agent Skills (SKILL.md) surfaces: list, online search, load,
   resources, audit (shadowing and invalid copies), git-based install and
   remove; four-source discovery order, compiled-in fallback, npx-skills
-  interop.
+  interop, and a per-conversation load ledger so a repeat `skill_load` answers
+  "already loaded" instead of re-dumping a body the conversation holds.
 - `systemprompt` — the replaceable conversation constitution, with the project
   context chain (override/AGENTS/CLAUDE per directory, ancestor walk, worktree
   shadow rule, lazy subtree loading, workspace tail), a prompt-slot seam
@@ -335,8 +349,10 @@ See [MANUAL.md](MANUAL.md) "Shipped components" (the per-component reference).
 - `agent` — subagent sessions: synchronous run, background spawn, status, wait,
   stop, steer, ask, notices, roster; durable jobs, lineage authorization,
   frozen controls, append-only continuation, settlement notices with wake and
-  pull lanes, memory-bearing forks, alignment on an activation ledger,
-  retirement, delegation-depth cap.
+  pull lanes (retired only by an ack sent after the append committed, so a
+  lost publish cannot lose a settlement), adjudication of completion claims
+  against durable host receipts, memory-bearing forks, alignment on an
+  activation ledger, retirement, delegation-depth cap.
 - `fabric` — programmable tool calling: compiled Nim guests, typed wrappers
   from pinned schemas, allowlisted `callTool`, budgets, effect-aware batching,
   program cache, artifact spill, cancellation, approval manifests by digest,
@@ -364,9 +380,9 @@ See [MANUAL.md](MANUAL.md) "Shipped components" (the per-component reference).
 
 ### Clients, demos and the bus itself
 
-- `cli` — the scripting driver: catalog, wait, call, install, and the headless
-  turn driver (`run`, attach-or-own a home, stream or `--quiet`, export a
-  transcript), with exit codes and its own timeout budget.
+- `cli` — the scripting driver: catalog, wait, call, install, doctor-runtime,
+  and the headless turn driver (`run`, attach-or-own a home, stream or
+  `--quiet`, export a transcript), with exit codes and its own timeout budget.
 - `console` — renders every envelope on the bus, with reconnect handling.
 - `dialog` — an SDK-free bash component demonstrating the protocol with two
   desktop dialog tools. Moved to `examples/dialog/` (out of the shipped build:
@@ -469,6 +485,11 @@ See [MANUAL.md](MANUAL.md) "Approvals"; [WIRE.md](WIRE.md) "Approvals".
   terminal prompt; **deny** when no human is reachable, never a silent grant.
 - Timeouts that deny, a resolution notice that dismisses stale prompts, and a
   per-conversation auto mode that is logged loudly.
+- A denial is memoized for the rest of the turn, so a repeat of the same gated
+  call refuses at once (`already denied in this turn`) instead of waiting out
+  another full timeout; the memo clears at each turn start and before a client
+  `invoke`, which is a fresh human interaction and is still asked. A denial
+  does not end the turn.
 - Persisted per-tool "don't ask again" grants, keyed by tool and, for
   program-shaped calls, by content digest.
 - Program approvals by content: source digest, full source artifact, selected
@@ -482,6 +503,11 @@ See [MANUAL.md](MANUAL.md) "Approvals"; [WIRE.md](WIRE.md) "Approvals".
   fail-closed behavior where a limit is unknown.
 - The explicit trust boundary: the gate protects core-mediated callers only,
   and direct bus callers are documented as trusted peers.
+- First-open home trust: a harness home that has never run starts only the
+  core-owned bootstrap set (`store`, `bash`, `builder`, `llm`, `systemprompt`)
+  unless `NIF_TRUST` or a recorded `var/home-trust` decision allows more;
+  manifest autostart components and restored spawn records wait. Not a
+  sandbox — `make build` still compiles the checkout.
 
 ## SDKs
 
@@ -555,14 +581,19 @@ See [MANUAL.md](MANUAL.md) "State and configuration", "Environment variables".
 - Environment-driven configuration: every harness variable carries the `NIF_`
   prefix, with `.env` as the local override file and a commented reference
   copy, plus documented precedence rules.
-- Settings that are not env: boot selection, store-backed registries, the
-  conversation header, home/project files (skills, language-server registry,
-  edit-undo store), browser display state, and `var/` derived state.
+- Settings that are not env: boot selection, store-backed registries, declared
+  config domains (`memory`, `core`, `heartbeat` and `git.mutations` among
+  them), the conversation header, home/project files (skills, language-server
+  registry, edit-undo store), browser display state, and `var/` derived state.
+- The optional `config` component: owners declare settings domains and
+  `config_patch`/`config_reset` validate and forward to the owner with
+  compare-and-set; where a historical `NIF_*` spelling exists it remains the
+  migration fallback.
 - The full store kind inventory used by core and components (conversations,
   messages, components, plugins, providers, toolset snapshots, slash table,
-  subagent jobs/notices/lineage, programs, profiles, approvals, compaction
-  receipts/inputs/projections, spills, attachments, MCP records, advisory
-  shadow records).
+  subagent jobs/notices/lineage, tool dispatch intents and receipts, programs,
+  profiles, approvals, compaction receipts/inputs/projections, spills,
+  attachments, MCP records, advisory shadow records).
 - Single-writer discipline for the file-backed store and its lock; no
   cross-engine data movement.
 - Disposable-vs-durable separation: `var/` mixes durable data and build output;
@@ -613,8 +644,11 @@ work lives in [PLAN.md](PLAN.md); proposals live in
 - Compilation-free JavaScript execution for TypeScript components.
 - `fabric {api: true}` declarations and teammate-style collaboration.
 - Automatic thinking/model escalation and de-escalation.
-- Completed per-conversation sandbox enforcement and macOS Seatbelt support.
-  The opt-in Linux shell guard and partial mask checks are implemented; see
+- macOS Seatbelt support, network permission as its own policy and conditional
+  grants. The opt-in Linux shell guard, the per-conversation policy with the
+  in-process file tools enforcing it, and the mask checks are implemented; every
+  other reader (`git`, `lsp`, `repomap`, MCP servers, the builder) still needs
+  its `x-harness.sandbox` declaration. See
   [current limits](research/SANDBOX-BASH-STATUS.md).
 - A real-provider acceptance run of the F2 exit (patch/commit artifact), and
   automatic retry of work whose outcome is `uncertain`. Delegation, admission

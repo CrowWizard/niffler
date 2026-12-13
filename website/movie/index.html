@@ -265,7 +265,7 @@
           <h3>tool-pair repair · history is never rewritten</h3>
           <div class="stitch">
             <div class="row"><span class="mint">✓</span><span>call a — result recorded</span></div>
-            <div class="row"><span class="gap">✗</span><span>call b — write lost to an outage</span></div>
+            <div class="row"><span class="gap">✗</span><span>call b — result missing from stored history</span></div>
             <div class="row" id="healRow"><span class="healed">✚</span><span class="healed">call b — repaired on load, and recorded</span></div>
           </div>
           <div class="split">
@@ -274,6 +274,10 @@
             <span class="mono dimc">visible in <b>context_status</b></span>
           </div>
         </div>
+      </div>
+      <div class="note-row" style="margin-top:18px">
+        <span class="mono dimc">component dies mid-call → <b>[component-exited]</b> in ~2 s · conversation intact · retry once it re-registers</span>
+        <span class="mono dimc">spawned nats-server dies → respawned on the same port · children re-attach</span>
       </div>
     </section>
 

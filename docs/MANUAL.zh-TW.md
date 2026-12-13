@@ -65,7 +65,7 @@
 | `var/models/`、`var/processes/`、`var/repomap-tags/`、`var/fetch/` | 元件狀態：models.dev 目錄快取、背景程序記錄、repomap 標籤快取、溢出的 fetch 主體 |
 | `var/nats-pid` | 生成的匯流排 core 的 pid（僅用於崩潰清理 — 執行中的 core 在退出時停止自己的匯流排） |
 | `var/build/` | 代理建置元件的原始碼檔案（builder 的暫存目錄）：Nim 為一個 `<name>.nim`，Go 和 TypeScript 為整個專案目錄（`go.mod`、`package.json`/`tsconfig.json`、`node_modules/`、`dist/`）。它是代理建置元件原始碼的**唯一**副本 — 持久化的 `component` 記錄不攜帶任何原始碼，因此 `make clean` 保留此目錄（僅刪除編譯後的二進位檔） |
-| `var/nimcache/`、`nimcache/` | 編譯快取；`make clean` 僅刪除這些目錄和 `var/bin/`，保留儲存、基準結果、日誌、外掛和代理建置的原始碼 |
+| `var/nimcache/`、`nimcache/` | 編譯快取；`make clean` 僅刪除這些快取和 Make 管理的二進位檔，保留儲存、基準結果、日誌、外掛和代理建置的原始碼 |
 
 ### Shipped components
 
@@ -96,7 +96,7 @@
 | `systemprompt` | Nim | optional | 會話憲章：會話執行器每個會話從 `svc.systemprompt.call` 取得一次系統提示（見[系統提示（`systemprompt`）](#system-prompt-systemprompt)） |
 | `compaction` | Nim | optional | 預設可替換的 `compaction_propose` 實作：驗證執行器擁有的分頁快照，選擇允許的切割，並返回結構化檢查點候選；只有執行器驗證並提交投影 — 該工具本身是 `hidden` ＋ `x-harness.runner: true`（讀取效應，120 秒），因此沒有模型見過它，只有執行器或其他元件呼叫它；當元件不存在或被殺死時，摘要關閉，確定性層級（修剪、兩個 stub 層級、按比例裁剪）仍然執行 — 階梯會降級，但不會停止 |
 | `recall` | Nim | optional | 隨需的 `context_recall` 解析器，用於規範訊息、完整溢出文件和當前持久檢查點 — 加上 `mode: search`，對會話的整個規範歷史（包括被修剪/壓縮掉的消息）進行 grep |
-| `cli` | Nim | — | 用於腳本/CI 的隨需匯流排驅動程式（`catalog`/`wait`/`call`/`install`）以及無頭回合驅動程式（`run`—— 附加至某個 home 或 `--own` 一個，串流或 `--quiet`，可選 `--export` 轉錄）— 一個從不發佈 `reg.publish` 的純客戶端，因此它從不出現在 `catalog` 中，且 `cli wait cli` 永遠不可能成功 |
+| `cli` | Nim | — | 用於腳本/CI 的隨需匯流排驅動程式（`catalog`/`wait`/`call`/`install`/`doctor-runtime`）以及無頭回合驅動程式（`run`—— 附加至某個 home 或 `--own` 一個，串流或 `--quiet`，可選 `--export` 轉錄）— 一個從不發佈 `reg.publish` 的純客戶端，因此它從不出現在 `catalog` 中，且 `cli wait cli` 永遠不可能成功 |
 | `console` | Nim | — | 隨需匯流排檢視器（在 stdout 上渲染每個信封） |
 | `observe` | Nim | optional | 有界的即時匯流排環、監聽/追蹤探針、安全擷取匯出和 NATS 監控（見[觀察與日誌](#observation-and-logs)）— 全部十二個工具都是隨需的，且沒有一個宣告 `x-harness.effect`，因此 fabric 批次主機將甚至 `observe_events`/`observe_logs` 排程為寫入 |
 | `logfile` | Nim | optional | 輪替的 JSONL 接收器和有界的持久日誌搜尋（見[觀察與日誌](#observation-and-logs)）— 兩個工具都是隨需的，且兩者都不宣告 `x-harness.effect`，因此 fabric 批次主機將甚至 `logfile_search` 排程為寫入 |
@@ -337,7 +337,7 @@ Niffler 沒有單一設定檔。環境用於啟動決策，儲存文件與對話
 | `NIF_LSP_BIN_DIRS` | 在 PATH 之外搜尋伺服器二進位檔的額外目錄（以冒號分隔；開頭的 `~` 表示你的 home 目錄） | — |
 | `NIF_TRAFILATURA` | Trafilatura 執行檔路徑/名稱；`off` 停用外部擷取 | auto-detect `trafilatura` on `PATH` |
 | `NIF_LOG_LEVEL` | SDK 結構化日誌發布閾值（`debug`、`info`、`warn`、`error`） | `info` |
-| `NIF_RECONNECT_GRACE_S` | Nim 或 Go SDK 元件在匯流排不可達時容忍的秒數，超過後**重新接入**：重新解析 URL（`NIF_NATS_URL` → `$NIF_ROOT/var/nats-url`——絕不猜測眾所周知的連接埠）、在訂閱前驗證回應的 core 服務此 root、重新撥號（Nim 採指數退避）、重建每個訂閱並重新發佈 `reg.publish`；被拒絕的候選會在下一輪探索中重試，而不會被加入。刻意高於 NATS 用戶端自身的重連預算（約 2 分鐘），因此更短的中斷絕不觸發它；不是正數的值會保留預設值。TypeScript SDK 目前尚不重新接入 | `180` |
+| `NIF_RECONNECT_GRACE_S` | SDK 元件在匯流排不可達時容忍的秒數，超過後**重新接入**：重新解析 URL（`NIF_NATS_URL` → `$NIF_ROOT/var/nats-url`——絕不猜測眾所周知的連接埠）、在訂閱前驗證回應的 core 服務此 root、重新撥號（Nim 採指數退避）、重建每個訂閱並重新發佈 `reg.publish`；被拒絕的候選會在下一輪探索中重試，而不會被加入。刻意高於 NATS 用戶端自身的重連預算（約 2 分鐘），因此更短的中斷絕不觸發它；不是正數的值會保留預設值。三個 SDK 均已實作；TypeScript 以週期性 `flush()` 偵測連線健康並同樣重新解析 | `180` |
 | `NIF_NATS_DIAL_TIMEOUT` | Go SDK 元件首次 NATS 握手（以及重新接入）允許的秒數。透過 `ssh … incus exec … cli relay` 到達的中繼匯流排，在 INFO 到達前需付出行程啟動加上全新 TCP 連線的成本，nats.go 預設的 2 秒無法滿足；1–600 的值會被採用，其他值保留預設值 | `15` |
 | `NIF_LLM_MAX_RETRIES` | 對暫時性 LLM 失敗（429/5xx/超載/連線中斷）的額外嘗試次數，採指數退避；每次重試會宣告 `ev.session.<id>.retry`。驗證/配額/錯誤請求錯誤一律快速失敗 | `2` |
 | `NIF_LLM_MAX_STREAM_RETRIES` | 串流回應中途中斷時的額外嘗試次數——與一般情況分開編列預算，因為中斷的串流可能已經計費輸出 | `2` |
@@ -398,8 +398,9 @@ Niffler 沒有單一設定檔。環境用於啟動決策，儲存文件與對話
 | `NIF_LOG_ROTATE_MB` | `var/logs` 中單一檔案的上限；超過後輪轉為 `<name>.log.1`（保留一代） | `5` |
 | `NIF_LOG_RETENTION_DAYS` | core 掃掠前保留子行程日誌的天數 | `7` |
 | `NIF_SPAWN_WAIT_MS` | `core.spawn` 在使呼叫失敗前，等待新元件在目錄中註冊的時間（限制 250–120000）；當目錄記錄到拒絕時等待會提早結束，因此此旋鈕只約束沉默的元件 | `5000` |
+| `NIF_TRUST` | 此 harness home 是否可以執行 checkout 攜帶的程式碼：`always` 信任，`never` 拒絕，`ask` 在有 tty 時詢問（否則拒絕）。未設定時先查 `var/home-trust`（人類記錄的答覆），再把已執行過的 home（存在 `var/store.db` + `var/logs`）視為已信任，以免升級停用可用的安裝；否則在有 tty 時詢問（無人可問時不信任）。不受信任的 home 仍會啟動並可檢查；只跳過非 bootstrap 的 manifest 自啟動元件與持久化 spawn 記錄，啟動日誌會逐一列出 | 未設定 |
 
-**建置與腳本旋鈕**——由 harness 周圍的腳本讀取，絕不由元件讀取：`NIF_BIN_DIR`（`scripts/install.sh` 將 PATH 項目連結進去的 bin 目錄）、`NIF_BUILD_LOCK`（`scripts/with-build-lock.sh` 以 flock 鎖定的鎖檔——建置時排他，測試執行時共享）、`NIF_NATS_CLI`（`examples/dialog/dialog.sh` 驅動的 nats CLI——此處唯一一個元件確實會讀取的項目：僅在 `nats` 既不在 `PATH` 也不在 `$HOME/go/bin` 時才會查詢它）、`NIF_CONF_KEEP`，加上測試輔助 `NIF_STORE_BIN` 與 `NIF_REPO_ROOT`。`NIF_LSP_BIN` 與 `NIF_LSP_BIN_DIRS` 是執行時變數，留在上表。鎖只涵蓋 `make`：`builder.build` 在其外執行，因此執行時元件建置可能與 `make build` 競爭——而 `make clean` 會在其下刪除 `var/bin` 與 `var/build`。當 agent 正在建置元件時，請停止 harness。
+**建置與腳本旋鈕**——由 harness 周圍的腳本讀取，絕不由元件讀取：`NIF_BIN_DIR`（`scripts/install.sh` 將 PATH 項目連結進去的 bin 目錄）、`NIF_BUILD_LOCK`（`scripts/with-build-lock.sh` 以 flock 鎖定的鎖檔——建置時排他，測試執行時共享）、`NIF_NATS_CLI`（`examples/dialog/dialog.sh` 驅動的 nats CLI——此處唯一一個元件確實會讀取的項目：僅在 `nats` 既不在 `PATH` 也不在 `$HOME/go/bin` 時才會查詢它）、`NIF_CONF_KEEP`，加上測試輔助 `NIF_STORE_BIN` 與 `NIF_REPO_ROOT`。`NIF_LSP_BIN` 與 `NIF_LSP_BIN_DIRS` 是執行時變數，留在上表。鎖只涵蓋 `make`：`builder.build` 在其外執行，因此執行時元件建置可能與 `make build` 競爭——而 `make clean` 會在其下刪除 Make 管理的二進位檔（但保留外掛和 `var/build` 原始碼）。當 agent 正在建置元件時，請停止 harness。
 
 每個 Niffler 變數都帶有 `NIF_` 前綴，因此 harness 絕不會與使用裸慣例（`NATS_URL`、`OPENAI_API_KEY`）的工具衝突。
 
@@ -547,6 +548,7 @@ tty 管理 shell 則是互動式介面：
 ./var/bin/cli wait <component> [secs]        # wait for registration
 ./var/bin/cli call <tool> '<json args>'      # dispatch, print the result
 ./var/bin/cli install <repo>[@<ref>]         # plugin_install + verify
+./var/bin/cli doctor-runtime                 # check registered plugin/spawn binaries
 ```
 
 `catalog` 會列印開頭的 `# harness: <root> @ <gitHash>` 行，指出是哪個複製的 core
@@ -560,7 +562,7 @@ catalog 為空時，它會以結束碼 1 退出。`cli install` 會複製、透�
 最多 60 秒讓 core 接受工具，然後等待 `--timeout=<secs>`（預設 30 秒）以取得
 回覆——這是 cli 自己的預算，絕不是工具的 `x-harness.timeoutMs`，因此慢速工具
 需要明確延長（`cli --timeout=600 call build …`）。基於名稱的驗證無法區分現有的
-已接受元件與同名的新啟動程序。
+已接受元件與同名的新啟動程序。`doctor-runtime` 檢查目前檢出執行中 harness 所登記的已安裝外掛與已保存 spawn 記錄的可執行檔：結束碼 0 表示每個登記的檔案都存在且可執行，1 會指出缺少的項目（外掛二進位檔會提示 `plugin_update`），2 表示無法讀取登記記錄或執行中的 harness 屬於其他檢出。它只讀取登記記錄——從不啟動、建置或修復任何東西。
 
 它是單純的匯流排用戶端：`cli call` 直接分派至 `svc.<component>.call`（只有
 catalog 讀取會經過 core），因此其呼叫會繞過核准閘門、工作區和會話注入、工具的
@@ -659,6 +661,10 @@ MCP-bridge 伺服器的每個工具也以相同方式把關，而諸如 `provide
 - 沒有用戶端回應的工具核准會在 5 分鐘（`timeoutMs`，300 秒）後逾時並被拒絕
   （記錄會顯示 `timed out after Ns — denying`）；`/limit` 的繼續詢問有其自己
   較短的視窗（120 秒）。
+- 被拒絕的受閘門工具會在該回合剩餘時間內被記住：重複呼叫會立即以
+  `approval denied for tool '<name>' (already denied in this turn — ask the
+  human, or continue without it)` 拒絕，而不再等待另一個核准逾時。此備忘會在
+  每個回合開始時以及用戶端 `invoke` 之前清除（新的人類互動仍會被詢問）。
 - `NIF_AUTO_APPROVE=1` 會繞過閘門（無頭自動化）。
 - core 自己的破壞性工具命名為 `spawn`、`kill`、`remove` 和
   `conversation_delete`；它們在 `handleCoreTool` 內按名稱把關，而非透過
@@ -772,7 +778,7 @@ mid-turn — retry when the turn finishes」），而非等待：回合永遠不
 此後的一切由 core 而非元件掌控：影像按位元組嗅探出的 MIME 白名單驗證（元件的宣告只是提示，
 位元組才是結論）、按上限裁剪（每個工具結果 4 張、每張 4 MB、每則訊息 4.5 MB）、作為
 `attachment`/`attachmentdata` 文件存放在承載它們的訊息之下，並由唯一一條共享的投影規則
-物化進 provider 請求 —— 在 `NIF_ATTACH_BUDGET` 內由新到舊，更早的影像替換為一行指明檔案
+物化進 provider 請求 —— 在 `core.attachBudget` 設定內由新到舊（`NIF_ATTACH_BUDGET` 是遷移回退），更早的影像替換為一行指明檔案
 的文字標記。格式錯誤或超限的 `images` 陣列**絕不**讓回合失敗：拒絕原因會附加到工具自身的
 文字之後（`[images from this result were not attached: …]`），這樣模型能知道原因；而讀取到
 超限檔案時是*如實回報*而非靜默縮放 —— 靜默縮放等於對「這看起來是什麼樣」給出錯誤答案。
@@ -824,7 +830,7 @@ Core 會監看一段會話使用了模型 context window 的多少，並以*極�
   當 provider 回報快取的輸入（`prompt_tokens_details.cached_tokens`）時，status 事件也會攜帶該會話的累計快取拆分為 `cache {prompt, read, hitRate}`（prompt 與快取 token 的加總，比率以百分比表示）；會話標頭以 `cachePrompt`、`cacheRead` 與 `cacheHitRate` 保留相同數字。由於 prompt 前綴已凍結，第一次請求後多數 prompt token 應已被快取，因此偏低的比率是值得留意的訊號（web UI 在每則訊息顯示 `⚡ <cached>/<prompt> cached`，並在 `/info` 顯示累計拆分；TUI 在其標頭顯示 `cache NN%` 標籤，並在 `/status` 顯示相同拆分）。
 - 已持續保存的訊息帶有永遠不會送達 LLM 的稽核中介資料：每則訊息上的 `createdAt`、各處的 `turnId`，以及 assistant、tool 與 error 記錄上的 `startedAt` / `durationMs`（當 LLM 呼叫本身失敗時會持續保存一筆 `error` 記錄，而重播會略過 error 角色）。
 - 准入會在**每一次** provider 請求前執行，包括每個工具迴圈回合。在已回報的使用量存在之前，它會以保守的 chars/4 估算為整份請求（訊息加上凍結的工具 schemas）定價。保留的餘裕是 catalog 中模型宣告的 output 上限（`limit.output`，例如 DeepSeek 的 384000）——provider 在准入時會將請求的 `max_tokens` 計入其 window，因此固定的 16K 保留量曾讓一個 736,803-token 的 prompt 溢出 1,048,576 的 provider 限制，而該 prompt 單獨是放得下的。`NIF_CTX_RESERVE` 會覆寫推導出的保留量。Core 會在到達有效線的 75% 時警告一次
-  （`ev.session.<id>.context {reason: "warn:threshold"}`）；到達該線時——絕不晚於 window 的 90%——core 會執行一個有界的階梯：確定性的工具結果剪除（加上過期讀取 stub）→ 已設定的 compactor（若無裁決而失敗則重放一次）→ 可重新取得結果 stub（`NIF_STUB_DERIVABLE=0` 可停用它）→ 按比例的最舊完整回合修剪 → 明確的 `context-recovery-required`。只有 compactor 需要元件或模型；其餘每一層都是確定性的且不會失敗，這正是階梯總能終止的保證。在傳輸線上，`llm` 元件另會將請求的 output 夾限至序列化 prompt（訊息加上工具 schemas）所留下的餘裕，因此任一層的估算漂移都無法將一個放得下的 prompt 推過 provider 的限制。它絕不會在知情下送出超出 window 的請求。
+  （`ev.session.<id>.context {reason: "warn:threshold"}`）；到達該線時——絕不晚於 window 的 90%——core 會執行一個有界的階梯：確定性的工具結果剪除（加上過期讀取 stub）→ 已設定的 compactor（若無裁決而失敗則重放一次）→ 可重新取得結果 stub（`core.stubDerivable`，或 `NIF_STUB_DERIVABLE=0`，可停用它）→ 按比例的最舊完整回合修剪 → 明確的 `context-recovery-required`。只有 compactor 需要元件或模型；其餘每一層都是確定性的且不會失敗，這正是階梯總能終止的保證。在傳輸線上，`llm` 元件另會將請求的 output 夾限至序列化 prompt（訊息加上工具 schemas）所留下的餘裕，因此任一層的估算漂移都無法將一個放得下的 prompt 推過 provider 的限制。它絕不會在知情下送出超出 window 的請求。
 - 觸發器以**provider 的尺度，而非估算的尺度**衡量：每一次成功的回應都會重新測量一個校準偏移（回報的 `prompt_tokens` 減去同一請求的本地估算），而准入、警告與修剪會以估算 + 偏移為候選定價。原始的 chars/4 代理可能落後較密集的 tokenizer 達數萬個 token——曾觀察到一個 524K-window 的會話中，「90%」線在約 99% 時無聲觸發，而一個 core 稱為 86% 的請求在 400 時被拒絕。該偏移以模型為範圍（模型變更時清除，從下一次回應重新學習），續接時從已儲存的使用量播種，夾限於 `[0, window]`，且永不持續保存——它會在第一次回應時重新測量。
 - 隨附的 `compaction_propose` 可替換：設定
   `NIF_COMPACTION_TOOL=<tool>` 以選用另一個 contract-v1 實作，或將其設為空以停用摘要，同時保留確定性守衛。該值是**工具名稱**，不是元件名稱：runner 會在 catalog 中解析它，並分派給註冊它的任一元件，因此替換品可位於任何元件中。空值或未註冊的值會略過自動階梯中的該階，並使 `/compact` 回答 `compacted:
@@ -1700,6 +1706,8 @@ Niffler 維護一份完整的全域目錄，同時對每個會話只暴露一組
 ### Declared configuration (the `config` component)
 擁有設定（settings）的元件繼續擁有它：值保存在該元件自己的 store 記錄中，並由它自己的工具寫入。可選的 `config` 元件在其上增加探索、驗證與一個統一的編輯 API，這樣無論是人或模型都不必知道哪個元件擁有哪個開關。
 
+Core 與 `heartbeat` 也擁有已宣告的 domain。`config_patch core` 設定 `attachBudget`、`emptyReplyRetries` 與 `stubDerivable`（`next turn` 生效）；`config_patch heartbeat` 設定 `enabled`、`tickMs` 與 `maxPerDay`（`immediate`）。每個都保留其歷史 `NIF_*` 拼寫作為遷移回退，因此從不 patch 該 domain 的部署行為與以前相同。
+
 擁有者會在啟動時發佈一份*宣告*（`config_declare`，hidden —— 屬於基礎設施，不是模型工具）：一個穩定的 domain id、它使用的 store kind、負責回應 `get`/`patch`/`reset` 的工具、用於取值的 JSON Schema 子集，以及每個屬性的 `x-config` 中介資料（`title`、`description`、`secret`、`readOnly`、`humanOnly`、`application`）。宣告是持久的，所以已停止的擁有者仍然會出現在清單中。
 
 | 工具 | 作用 |
@@ -2180,8 +2188,11 @@ gh auth status                 # 確認是哪個帳戶、哪些 scope 在應答
 heartbeat 由 `make build` 建置，僅透過獲准的 `spawn` 啟用，不自動啟動。
 用 `heartbeat_set {id, session, prompt, intervalSec}` 設定，`heartbeat_list`
 檢視，`heartbeat_remove` 刪除排程。修改需要核准；忙碌對話跳過觸發，不排隊。
-`NIF_HEARTBEAT=0` 暫停；輪詢預設 30000 毫秒；`NIF_HEARTBEAT_MAX_PER_DAY`
-預設每筆記錄滾動 24 小時內四次。runner 獨立驗證記錄並在推理前記錄准入。
+`enabled`、`tickMs` 與 `maxPerDay` 是已宣告的 `heartbeat` domain
+（`config_patch heartbeat`），立即生效。它們的歷史拼寫是遷移回退：
+`NIF_HEARTBEAT=0` 暫停；`NIF_HEARTBEAT_TICK_MS` 預設 30000 毫秒；
+`NIF_HEARTBEAT_MAX_PER_DAY` 預設每筆記錄滾動 24 小時內四次。
+runner 獨立驗證記錄並在推理前記錄准入。
 發布前預留嘗試，當機可能漏掉一次但不會重複執行。狀態只表示嘗試，不表示完成；
 結果在對話記錄中。heartbeat 不授予核准權限，也不維持 harness 存活。
 伺服器常駐執行時不要設定 `NIF_AUTOSTART=1`。詳見元件指南。
@@ -2706,9 +2717,9 @@ await comp.requestEnvelope(subject, envelope, timeoutMs?)
 每個 SDK 都讓 NATS 執行主體比對，並只分派綁定至傳遞該訊息的訂閱的處理常式。這避免了先前的交叉乘積，即一次呼叫可能透過 call、event 與 tap 路徑多次傳遞。Nim 保持無回呼且無執行緒；Go 使用其現有的互斥鎖，而 TypeScript 使用其 promise 鏈。關機時，Go 會先排空訂閱（至其有界的關閉寬限期），然後停止每個元件的傳遞迴圈並等待每個仍在執行的處理常式完成，以保留欠給呼叫方的回覆——已接受但從未開始的呼叫會被拒絕，而不是被靜默丟棄；而 TypeScript 會等待已排入佇列的處理常式，且不會使明確關閉自身元件的處理常式死鎖。
 
 #### Re-attaching after a bus outage
-NATS 用戶端會透明地重連至相同 URL，但匯流排在其重連預算之後仍不可達——或 harness 在新連接埠上重啟——過去會讓元件**存活卻失聰**：訂閱不再傳遞，未送出 `reg.depart`，目錄仍公告著無人能觸及的工具，恢復只能靠殺掉行程。Nim 與 Go SDK 現在會監視連線健康（每 2 秒一次 `Flush` 探測），一旦連線不健康持續 `NIF_RECONNECT_GRACE_S`（預設 180 秒，刻意高於用戶端自身的耐心），便**重新接入**：重新解析匯流排 URL（`NIF_NATS_URL` → `$NIF_ROOT/var/nats-url`，絕不猜測眾所周知的連接埠）、在訂閱前用 core 公告的 root 驗證每個候選、重新撥號（Nim 採指數退避；Go 在候選被拒絕時會在其健康 tick 上繼續重試探索）、重建每個訂閱（call、event 與 tap）並重新發佈 `reg.publish`——無需重啟行程。匯流排已消失的元件會以「無處可去」明確失敗，而不會遷移到回應眾所周知連接埠的任何 harness 上。
+NATS 用戶端會透明地重連至相同 URL，但匯流排在其重連預算之後仍不可達——或 harness 在新連接埠上重啟——過去會讓元件**存活卻失聰**：訂閱不再傳遞，未送出 `reg.depart`，目錄仍公告著無人能觸及的工具，恢復只能靠殺掉行程。Nim、Go 與 TypeScript SDK 現在會監視連線健康（每 2 秒一次 flush 探測；TypeScript 使用週期性 `flush()`），一旦連線不健康持續 `NIF_RECONNECT_GRACE_S`（預設 180 秒，刻意高於用戶端自身的耐心），便**重新接入**：重新解析匯流排 URL（`NIF_NATS_URL` → `$NIF_ROOT/var/nats-url`，絕不猜測眾所周知的連接埠）、在訂閱前用 core 公告的 root 驗證每個候選、重新撥號（Nim 與 TypeScript 採指數退避；Go 在候選被拒絕時會在其健康 tick 上繼續重試探索）、重建每個訂閱（call、event 與 tap）並重新發佈 `reg.publish`——無需重啟行程。匯流排已消失的元件會以「無處可去」明確失敗，而不會遷移到回應眾所周知連接埠的任何 harness 上。
 
-延遲公告的元件（Go SDK 的 `DeferAnnounce`，例如 `mcp-bridge`）必須在全新連線上重新發佈自己的契約，因為它可能在不健康期間已經漂移；以 `onReattached`（Go 為 `OnReattached`）註冊它。一般元件無需鉤子——重新接入已重新公告它們凍結的契約。TypeScript SDK 目前尚不重新接入。
+延遲公告的元件（Go SDK 的 `DeferAnnounce`，例如 `mcp-bridge`）必須在全新連線上重新發佈自己的契約，因為它可能在不健康期間已經漂移；以 `onReattached`（Go 為 `OnReattached`，TypeScript 為 `onReattached`）註冊它。一般元件無需鉤子——重新接入已重新公告它們凍結的契約。
 
 ```nim
 proc onReattached*(c: Component, handler: ReattachedHandler): Component
@@ -2716,6 +2727,10 @@ proc onReattached*(c: Component, handler: ReattachedHandler): Component
 
 ```go
 func (c *Component) OnReattached(h func(*Component)) *Component
+```
+
+```ts
+onReattached(handler: (c: Component) => void | Promise<void>): this
 ```
 
 前述的重新接入只有在寬限期過後才會觸發。若 Go 用戶端必須在*任何*已恢復的連線上協調持久狀態——包括短暫的 NATS 重連（例如重新掃描 activity feed）——請註冊 `OnReconnected`：它會在元件鎖之外執行，初始 `Connect` 不會呼叫它，且重複的恢復提示無害。
@@ -3107,7 +3122,7 @@ make test-bash      # ... or just one — `make help` lists every target
 harness 並行——`scripts/run-tests.sh` 正是靠這點來池化整套件。儲存庫
 建置寫入（`make build`、`make clean`）由 `scripts/with-build-lock.sh`
 序列化；執行時的 `builder.build` 不取該鎖，因此在第二個終端機的
-`make clean` 會在執行中的建置底下刪除 `var/bin`（但保留 `var/build` 原始碼）。
+`make clean` 會在執行中的建置底下刪除 Make 管理的二進位檔（但保留外掛和 `var/build` 原始碼）。
 代理建置的測試元件使用沙箱本地的 Nim 快取。
 
 有幾個測試帶有自己的 fixture，而非真正的模型：
@@ -3223,11 +3238,13 @@ make von-up         # 啟用受監督的 Von 啟動器（持久化 spawn 記錄�
                     # `make von-down` 再次移除）
 make test           # the full gate: the bus-contract suite
 make test-server    # the bus-contract suite alone (each test owns a private bus)
-make doctor         # check prerequisites
+make doctor         # 回報先決條件和選用功能
+make doctor-build   # 檢查建置相依項目，無需先編譯
+make doctor-runtime # 檢查隨附和登記的可執行檔，不重新啟動
 make ram            # RAM of running stacks (harness + components + nats + clients)
 make down-here      # stop this checkout's harness, components and spawned bus
                     # only — bench worktrees and other clones survive
-make clean          # remove only var/bin/, var/nimcache/, nimcache/; preserve data
+make clean          # remove Make-owned binaries and caches; preserve plugins and data
 ```
 
 - **無頭服務模式**（無 tty，供 UI／自動化使用）：

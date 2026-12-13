@@ -254,7 +254,15 @@ proc startComponent*(bin: string, url: string, root = "",
   for (k, v) in envPairs():
     env[k] = v
   env["NIF_ROOT"] = root2
-  env["NIF_NATS_URL"] = url
+  # An EMPTY url means "this core owns its bus". osproc processes inherit the
+  # parent's environment, so writing "" would leave the launching shell's real
+  # NIF_NATS_URL in place for os getEnv (empty reads as unset) — a test run
+  # from inside a harness would then attach to the developer's live bus instead
+  # of spawning its own, and every call would go somewhere else. Delete it.
+  if url.len == 0:
+    env.del("NIF_NATS_URL")
+  else:
+    env["NIF_NATS_URL"] = url
   env["NIF_NATS_SPAWN"] = "0"
   # A test core is never UI-autostarted. Without this, running the suite
   # from inside a harness-spawned shell inherits NIF_AUTOSTART=1 and every
@@ -281,6 +289,18 @@ proc startComponent*(bin: string, url: string, root = "",
   # still wins.
   for k in ["NIF_OPENAI_API_KEY", "NIF_OPENAI_BASE_URL", "NIF_OPENAI_MODEL",
             "NIF_OPENAI_PROVIDER", "NIF_OPENAI_CONTEXT", "NIF_LLM_PROVIDERS"]:
+    env[k] = ""
+  # Same hazard, session side: `bash` on a SESSION-DISPATCHED call injects
+  # NIF_SESSION_ID/NIF_MODEL/NIF_PROVIDER/NIF_REASONING_LEVEL from the runner's
+  # resolved turn context (components/bash/main.nim:provenanceVars), and a
+  # direct bus call must inject none of them (t_bash asserts exactly that). A
+  # suite run from inside a harness session — a real case, since the agent's own
+  # bash calls carry these — inherits them, and the child command inherits this
+  # process's environment, so the "direct call gets no ambient session" check
+  # read the harness's own values and failed on a correct component. Scrub
+  # before `extra`, like the credentials above.
+  for k in ["NIF_SESSION_ID", "NIF_MODEL", "NIF_PROVIDER",
+            "NIF_REASONING_LEVEL"]:
     env[k] = ""
   # Same hazard, approval side: a resident instance (scripts/server.sh) exports
   # NIF_APPROVALS_DEFAULT=auto, and a harness-spawned shell inherits it. A test

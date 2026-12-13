@@ -93,6 +93,15 @@ let mockOutputCap = block:
   except CatchableError: 0
 let mockEnforcePairing = getEnv("NIF_MOCK_ENFORCE_PAIRING", "") == "1"
 let mockVision = getEnv("NIF_MOCK_VISION", "")
+let mockModelName = getEnv("NIF_MOCK_MODEL_NAME", "mock-model")
+let mockCost = getEnv("NIF_MOCK_COST", "")
+  ## "input,output[,cache_read]" in USD per 1M tokens, reported by the mock's
+  ## `llm_resolve` as a catalog price. Unset = unpriced, the honest default.
+  ## The model name the mock ANSWERS with. Core prices what ANSWERED (issue
+  ## #82), so a cost test must set this to a name the catalog actually prices;
+  ## leaving it at the default exercises the unpriced branch, which is the
+  ## right default (most sandbox models are unknown) but proves nothing about
+  ## the arithmetic.
 let mockTextOnly = getEnv("NIF_MOCK_TEXT_ONLY", "") == "1"
 let mockHideCtx = getEnv("NIF_MOCK_HIDE_CTX", "").len > 0
 let mockUsageDetails = getEnv("NIF_MOCK_USAGE_DETAILS", "").len > 0
@@ -354,14 +363,25 @@ proc(c: Component, args: JsonNode): JsonNode =
     # first covered user entry: on generation 1 that is the objective; on a
     # later generation it is the rendered previous checkpoint, proving the
     # new checkpoint actually absorbed (rather than stacked beside) it.
-    var seed = "Compacted conversation"
+    # An AUTHORITATIVE objective supplied outside the covered span (issue #52)
+    # is copied verbatim, exactly as the instruction in front of it says. A real
+    # summarizer is told to do this, so the fixture obeying it is what keeps the
+    # contract honest: a checkpoint's `objective` comes from the record, never
+    # from a reading of the messages it summarized.
+    var authoritative = ""
+    var seed = ""
     if messages != nil and messages.kind == JArray:
       for i in 0 ..< max(messages.len - 1, 0):
         let m = messages[i]
         let body = m{"content"}.getStr("")
-        if m{"role"}.getStr("") == "user" and body.len > 0:
+        if body.contains("[CONVERSATION OBJECTIVE — AUTHORITATIVE"):
+          let cut = body.find("\n\n")
+          if cut >= 0: authoritative = body[cut + 2 .. ^1].strip()
+          continue
+        if seed.len == 0 and m{"role"}.getStr("") == "user" and
+            body.len > 0 and not body.contains("[COMPACTION"):
           seed = body
-          break
+    if seed.len == 0: seed = "Compacted conversation"
     if seed.len > 3500: seed = seed[0 ..< 3500]
     let excerpt = if seed.len > 240: seed[0 ..< 240] else: seed
     if mockCompactionLength:
@@ -370,7 +390,7 @@ proc(c: Component, args: JsonNode): JsonNode =
         "usage": {"prompt_tokens": est, "completion_tokens": 128,
                   "total_tokens": est + 128}}
     let checkpoint = %*{
-      "objective": seed,
+      "objective": (if authoritative.len > 0: authoritative else: seed),
       "constraints": ["Keep canonical history unchanged"],
       "decisions": ["Install only a runner-validated checkpoint"],
       "completedWork": [excerpt],
@@ -394,7 +414,7 @@ proc(c: Component, args: JsonNode): JsonNode =
       steer = "{\"action\":\"steer\",\"message\":\"Use `bash` to run the " &
         "build.\",\"tools\":[\"bash\"],\"confidence\":\"high\"," &
         "\"reason\":\"bash fits\"}"
-    return %*{"content": steer, "model": "mock-model",
+    return %*{"content": steer, "model": mockModelName,
       # cached-input breakdown (docs/research/EXPERT.md §8): lets t_expert assert the
       # expert's token accounting sees prompt-cache hits
       "usage": {"prompt_tokens": 900, "completion_tokens": 30,
@@ -426,24 +446,38 @@ proc(c: Component, args: JsonNode): JsonNode =
         let spec = script[min(served, script.len - 1)]
         var calls = newJArray()
         let batch = spec{"calls"}
+        # Accept BOTH `arguments` and `args` for a scripted call, and default a
+        # missing one to {} rather than serializing nil.
+        #
+        # `$(nil)` does not produce "null": it raises a nil storage access and
+        # takes the WHOLE mock down (measured — a scripted fixture wrote `args`
+        # and every subsequent chat call answered
+        # "[component-exited] llm died while 'chat' was in flight"). A test
+        # fixture that can be killed by a spelling mistake costs more than the
+        # spelling, so the arguments are normalized here instead of trusted.
+        proc callArgs(node: JsonNode): JsonNode =
+          for key in ["arguments", "args"]:
+            let v = node{key}
+            if v != nil and v.kind == JObject: return v
+          newJObject()
         if batch != nil and batch.kind == JArray:
           var ci = 0
           for one in batch:
             calls.add(%*{"id": "c" & $served & "_" & $ci, "type": "function",
                          "function": {"name": one{"name"}.getStr("bash"),
-                                      "arguments": $(one{"arguments"})}})
+                                      "arguments": $callArgs(one)}})
             inc ci
         else:
           calls.add(%*{"id": "c" & $served, "type": "function",
                        "function": {"name": spec{"name"}.getStr("bash"),
-                                    "arguments": $(spec{"arguments"})}})
+                                    "arguments": $callArgs(spec)}})
         return %*{"content": "", "tool_calls": calls,
-                  "model": "mock-model", "usage": roundUsage}
+                  "model": mockModelName, "usage": roundUsage}
       return %*{"content": "",
                 "tool_calls": [%*{"id": "c" & $served, "type": "function",
                                   "function": {"name": "bash",
                                                "arguments": $(%*{"command": mockToolCmd})}}],
-                "model": "mock-model",
+                "model": mockModelName,
                 # Real providers report usage on tool-call rounds too; the
                 # core measures its calibration offset from every response.
                 "usage": roundUsage}
@@ -461,7 +495,7 @@ proc(c: Component, args: JsonNode): JsonNode =
     addUsageDetails(usage)
     if mockCtx > 0 and not mockHideCtx:
       usage["context"] = %mockCtx
-    return %*{"content": "done — " & objective, "model": "mock-model",
+    return %*{"content": "done — " & objective, "model": mockModelName,
               "usage": usage}
   if not workingFirstRound.getOrDefault(sessionId, false):
     workingFirstRound[sessionId] = true
@@ -472,8 +506,8 @@ proc(c: Component, args: JsonNode): JsonNode =
               "tool_calls": [%*{"id": "c1", "type": "function",
                                 "function": {"name": "bash",
                                              "arguments": "{\"command\":\"sleep 1.5\"}"}}],
-              "model": "mock-model"}
-  return %*{"content": "working-done", "model": "mock-model",
+              "model": mockModelName}
+  return %*{"content": "working-done", "model": mockModelName,
             "usage": {"prompt_tokens": 100, "completion_tokens": 10,
                       "total_tokens": 110}})
 
@@ -489,6 +523,11 @@ proc(c: Component, args: JsonNode): JsonNode =
   # NIF_MOCK_HIDE_CTX withholds it to exercise the §6.5 recovery path where
   # capacity is unknown until the provider rejects.
   var r = %*{"ok": true, "provider": "mock-provider",
+             # ECHO the requested model, as before: a resolve answer describes
+             # what was ASKED FOR (t_compaction asserts the parent's pin comes
+             # back), while the CHAT reply's `model` is what answered — and that
+             # is what core prices. Conflating the two broke the inheritance
+             # assertion.
              "model": args{"model"}.getStr("mock-model")}
   if mockCtx > 0 and not mockHideCtx:
     r["context"] = %mockCtx
@@ -498,6 +537,19 @@ proc(c: Component, args: JsonNode): JsonNode =
   if mockVision.len > 0:
     r["vision"] = %(mockVision != "0")
     r["visionSource"] = %"catalog"
+  # A catalog price, the way the real adapter reports it (issue #82). Omitted by
+  # default so every pre-existing test keeps the UNPRICED path — which is also
+  # the honest default, since most sandbox models are in no catalog.
+  #
+  # Without this the cost meter could never be exercised at all: core reads the
+  # price from THIS reply, so a mock that never reports one makes every turn
+  # unpriced no matter what the catalog says.
+  if mockCost.len > 0:
+    let parts = mockCost.split(',')
+    var cst = %*{"input": parseFloat(parts[0]),
+                 "output": parseFloat(parts[min(1, parts.high)])}
+    if parts.len > 2: cst["cache_read"] = %parseFloat(parts[2])
+    r["cost"] = cst
   r)
 
 comp.run()

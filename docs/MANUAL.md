@@ -70,7 +70,7 @@ A one-file index of every shipped capability (not a reference) is
 | `var/models/`, `var/processes/`, `var/repomap-tags/`, `var/fetch/` | component state: the models.dev catalog cache, background-process records, the repomap tag cache, spilled fetch bodies |
 | `var/nats-pid` | pid of the bus core spawned (crash cleanup only — a live core stops its own bus on exit) |
 | `var/build/` | source files of agent-built components (builder's scratch dir): one `<name>.nim` for Nim, a whole project directory for Go and TypeScript (`go.mod`, `package.json`/`tsconfig.json`, `node_modules/`, `dist/`). It is the **only** copy of an agent-built component's source — the persisted `component` record carries none, so `make clean` preserves this directory (but removes its compiled binaries) |
-| `var/nimcache/`, `nimcache/` | compiler caches; `make clean` removes only these and `var/bin/`, preserving all other runtime state, benchmark results, logs, plugins and agent-built sources |
+| `var/nimcache/`, `nimcache/` | compiler caches; `make clean` removes these caches and Make-owned binaries, not plugin binaries, preserving all other runtime state, benchmark results, logs, plugins and agent-built sources |
 
 ### Shipped components
 
@@ -93,7 +93,7 @@ A one-file index of every shipped capability (not a reference) is
 | `edit` | Nim | optional | the file tools: `read` (an image path — png/jpeg/gif/webp/bmp, recognized by its bytes rather than its extension — returns the image itself for the model to look at instead of the `E_NOT_TEXT` binary refusal, with a caption naming file, format, byte size and dimensions; over `READ_IMAGE_MAX_BYTES` (3.5 MB) the file is *reported*, never silently downscaled, and `capture`/`save_as` calls skip the image path entirely, so a var-capable call cannot smuggle pixels into a variable; see [Images](#images-dropped-and-tool-produced)); `read` (canonical `reads` array — up to 12 files/ranges in one call (per item 2000 lines, 256 KB, 2 KB per line — a longer line becomes a `bash: sed -n …` notice; 512000 bytes aggregate per call, the remainder reported as a per-item error that does not fail the batch), pageable, single-file `path` sugar; a whole read of a >1000-line file with a language server for its type returns the lsp symbol outline instead — window with offset/limit, or `offset: 1` to read whole anyway, `NIF_READ_OUTLINE_LINES` tunes/disables — a whole re-read of a file ≥512 bytes that this conversation already read in full and that is byte-identical returns `[unchanged] <path>: N bytes, M lines, digest <sha1>` instead of the text; `force: true` (or any offset/limit window) forces the re-dump, and windowed reads and small files always re-dump; a *select* item ({glob|path, pattern?, word?, context?, max?}) locates-then-fetches in one call — with no pattern it lists the matched paths like find/ls, while a literal pattern returns verbatim hit regions ±context lines (grep semantics) ready to copy into `edit`'s `old_string`; `glob` accepts `f*.go` (one directory), `**/*.go` (recursive) and `dir/**` (everything below that directory, not the whole root); one unreadable target (a binary, a directory, an oversized file) is a per-item `error` row in `items[]` and a `[skipped: …]` line in the text, never a failed batch; a zero-hit file is reported in `items[]` but does not spend the 64-file answer cap (so a pattern over a wide glob still reaches the hits), a glob past the 512-file scan cap and a call past the byte budget (192 KB of rendered regions per call) each add an explicit `[read limit: …]` notice, and a regex-shaped `pattern` that finds nothing gets a literal-match hint — matching itself is always grep -F), `edit` (only ever changes *existing* text files — a missing path is `E_NOT_FOUND`, an empty file `E_EMPTY`, both pointing at `write` as the way to create content; takes an `edits[]` array of `{old_string, new_string, replace_all?}` pairs — there is no separate multi-edit tool — all matched against the *original* file, checked for overlap and no-change, then written in one atomic rename; the guarded fallback cascade is trailing whitespace → indentation drift → unicode punctuation → block anchors by Levenshtein similarity ≥ 0.65 → double-escaped text, and every tier must still match exactly once; a staleness gate sits *before* matching — when the conversation's last-observed digest of the file differs from disk (an external edit, or a `bash` mutation since the read/write), `edit` refuses with `E_STALE` instead of matching text the model has never seen: re-read and redo. Session-less callers (`cli`, other components) are not tracked and skip the gate), `replace_across` (sed-style literal s///g across a bounded file set in one call — `paths` and/or `glob` (`f*.go` in one directory, `**/*.go` recursively), rules applied in order like a sed pipeline with an optional `word` (\b) span, every occurrence per file and zero-match files passing like sed; a zero *total* match is refused with `E_NO_MATCH` so a mistyped needle cannot silently succeed, per-file counts come back, and each changed file gets its own undo entry that `undo_last_edit` reverts individually; bounded by a 512-file glob-accident circuit breaker and a 32 MB per-call undo pre-image budget (`E_TOO_LARGE`) — the counting pass writes nothing until every refusal has passed), `write` (atomic whole-file: creates parent directories, follows symlinks, preserves the target's permissions, caps the payload at `NIF_WRITE_MAX_BYTES` = 900000), `undo_last_edit` (single-level per file — the previous edit only, not a stack — persisted across restarts and keyed by absolute path, reverting content, BOM and line endings exactly; refused with `E_UNDO_STALE` when the file was modified or deleted after the edit, in which case the stale record is *discarded* (re-read and edit forward); the undo record is written before the file, so a store failure refuses the edit with `E_UNDO_UNAVAILABLE` rather than losing the ability to revert; approval-gated mutations); `read`, `edit`, `replace_across` and `write` additionally carry the session-variable pipeline controls (`save_as` captures a response field, `resolve_vars: true` substitutes `$name` in that call's arguments — every other `$` stays literal; see [WIRE.md](WIRE.md) `x-harness.variables`); anchored block moves live in the [niffler-hashline](https://github.com/gokr/niffler-hashline) plugin |
 | `lsp` | Nim | optional | language-server seam: one `lsp` tool — `diagnostics` (compiler/lint errors without a test run), `documentSymbol` (file outline: every symbol with kind, name and one-based position), `workspaceSymbol` (repo-wide symbol search on the server's index — fuzzy `query`, cross-file results), `goToDefinition`, `findReferences`, `goToImplementation`, `hover`, `warmup` — plus `lsp_servers` (list the merged registry) and `lsp_registry` (`add`/`remove` an entry, approval-gated) — over any configured stdio language server (gopls, nimtortoise, typescript-language-server, pyright, rust-analyzer, clangd, bash-language-server, jdtls, intelephense, solargraph, csharp-ls by default). The registry is data (`$XDG_CONFIG_HOME/niffler-lsp/servers.json`): adding a language is a config entry or an `lsp_registry add` the agent can make itself — never code (AGENTS.md: language-agnostic core). On-demand tools |
 | `git` | Nim | optional | repo inspection: `git_status`/`git_diff`/`git_log`/`git_show`/`git_blame` over fixed argv (approval-free), plus `review_receipt` — a local diff-fingerprint write/check pair under `var/review-receipts/` for pre-push review handoff (never calls a model; check fails when the diff changed since the receipt). With the declared `git.mutations` setting on (the default) it also registers the approval-gated worktree/merge/commit verbs (`git_worktree`, `git_worktree_list`, `git_merge_preview`, `git_merge`, `git_commit`) — see [Worktrees](#worktrees). On-demand tools — the worker reaches them via `discover` + `invoke`, keeping the direct toolset small |
-| `agent` | Nim | optional | subagent sessions, nine tools: `agent_run`/`agent_spawn` (fresh or continued children, background jobs, durable settlement notices) plus `agent_status`/`agent_wait`/`agent_stop`/`agent_steer`/`agent_ask`/`agent_notices`/`agent_list` — see [Fabric and subagents](#fabric-and-subagents) |
+| `agent` | Nim | optional | subagent sessions, nine tools: `agent_run`/`agent_spawn` (fresh or continued children, background jobs, durable settlement notices, adjudicated completion claims) plus `agent_status`/`agent_wait`/`agent_stop`/`agent_steer`/`agent_ask`/`agent_notices`/`agent_list` — see [Fabric and subagents](#fabric-and-subagents) |
 | `expert` | Nim | optional | advisory peer: follows one or more sessions concurrently, LLM-judged, turn-bound steer (see [Expert advisory peer](#expert-advisory-peer-expert)) |
 | `jev` | Nim | optional | advisory discovery over a local decision model (docs/research/JEV-SPIKE.md): `jev_recommend {task, query, kind: "tools"|"skills"}` fetches a fresh shortlist via `core.discover`/`skill_list` and asks the configured System One backend which entry fits; `jev_suggest` takes a caller-supplied 1–24 candidate list, `jev_decide` asks raw typed (`noul`/`choice`/`score`) questions. All three are on-demand, read-effect and **advisory only** — they grant no permission, load no schemas/skills and invoke nothing; a backend outage is a fail-open result and the probability is uncalibrated. Local-only: `NIF_JEV_URL` must be a loopback `/v1/systemone` endpoint (no redirects). The backend (Von) is started by the `von` launcher or by hand — see [Advisory discovery (`jev`) and the Von launcher](#advisory-discovery-jev-and-the-von-launcher). Per-turn **shadow** observations are on by default (`NIF_JEV_SHADOW=0` opts out; `NIF_JEV_SHADOW_KIND`/`_SKILL_QUERY`/`_TOOL_QUERY` tune them) and land in store kind `jevshadow`, never in a conversation; an absent backend writes no record — one warning, then silent cooldowns |
 | `von` | Nim | **not in the manifest** | supervised launcher for the Von decision runtime behind `jev`: built by `make build` (`var/bin/von`), enabled by a persisted `core.spawn` record (`make von-up`; `make von-down`/`core.remove` disables), never autostarted. Starts `var/jev-venv/bin/von` as a kernel-cleaned child (`setpriv --pdeathsig`), adopts a Von already serving at the endpoint, and reports `starting`/`serving`/`absent`/`failed` through `von_status`. Missing venv = one warning and an honest `absent` status, re-checked on the idle seam (so `make install-jev` later is picked up) — never a crash loop. Env: `NIF_VON_BIN`, `NIF_VON_ARGS`, `NIF_VON_MODEL`, `NIF_VON_DEVICE`, `NIF_VON_HOST`, `NIF_VON_PORT`, `NIF_VON_POLL_MS`, `NIF_VON_BACKOFF_MAX_S` |
@@ -101,9 +101,10 @@ A one-file index of every shipped capability (not a reference) is
 | `grep` | Nim | optional (4 replicas) | ripgrep-backed search: `grep` (contents, path:line:match, direct, output capped) and `files` (sorted listing, on demand); .gitignore-aware, no shell quoting needed; stateless queue-group replicas overlap same-component searches — parameters, caps, exit codes and the effect classification are in [`grep` in detail](#grep-in-detail) |
 | `systemprompt` | Nim | optional | the conversation constitution: session runners fetch the system prompt from `svc.systemprompt.call` once per conversation (see [System prompt (`systemprompt`)](#system-prompt-systemprompt)) |
 | `compaction` | Nim | optional | default replaceable `compaction_propose` implementation: verifies runner-owned paged snapshots, chooses a permitted cut, and returns a structured checkpoint candidate; the runner alone validates and commits projections — the tool itself is `hidden` + `x-harness.runner: true` (read-effect, 120 s), so no model ever sees it and only a runner or another component calls it; with the component absent or killed, summarization is off and the deterministic rungs (prune, both stub tiers, proportional trim) still run — the ladder degrades, it does not stop |
+| `goal` | Nim | optional | the durable objective record (issue #52): one record per conversation (`<convId>:current`, with an append-only `<convId>:rev<6-digit>` history) holding `{version, objective, constraints[], acceptance[], status (active/paused/done/abandoned), revision, updatedAt, updatedBy}` — the authoritative copy of what a conversation was ASKED to do, declared rather than inferred. The runner appends it to the conversation as history (never the frozen prefix), restates it verbatim after a compaction or trim, and passes its raw objective to the compactor so a checkpoint cites it word-for-word instead of paraphrasing it; an abandoned record renders an explicit CLEARED notice. On-demand `goal_set`/`goal_update` (model declarations), `goal_status` (read) and approval-gated `goal_clear` (abandon), plus a hidden runner-only `goal_context`; a supplied `baseRevision` is compare-and-set for every writer, and a model may not overwrite a record a human corrected. Absent component means no record and compaction falls back to its previous phrasing — no turn fails |
 | `memory` | Nim | optional | durable fact memory, scoped per repository (see [Long-term memory](#long-term-memory)). Seven on-demand tools: `memory_remember` (one live fact per SUBJECT — re-remembering updates it and keeps the prior text as a revision), `memory_search` (local token-prefix ranking over the scope's records), `memory_get` (one record plus its revision trail), `memory_list`, `memory_forget` (archives a higher revision, never destroys; approval-gated), `memory_recall` (the bounded block) and `memory_scopes` (which scopes resolve here and where they live). Scope is keyed on the repository's PRIMARY root via `sdk/checkout.nim`, so a linked worktree shares its primary's memory rather than starting blank. Facts are appended to conversations through their own `svc.session.<id>.memory` lane — append-only history, never the frozen prefix — at a conversation's first turn and again after a compaction or trim. Every tool degrades to an empty result without a store; absent component means no memory and nothing else changes |
 | `recall` | Nim | optional | on-demand `context_recall` resolver for canonical messages, full spill documents, and the current durable checkpoint — plus `mode: search`, a ranked search over the conversation's whole canonical history (trimmed/compacted-away messages included) through the store's search index, with a substring-grep fallback when the store cannot search; `scope: "all"` widens to every conversation but is refused for session calls (a cross-conversation disclosure — direct bus callers only, issue #51) |
-| `cli` | Nim | — | on-demand bus driver for scripts/CI (`catalog`/`wait`/`call`/`install`) and the headless turn driver (`run` — attach to a home or `--own` one, stream or `--quiet`, optional `--export` transcript) — a pure client that never publishes `reg.publish`, so it never appears in `catalog` and `cli wait cli` can never succeed |
+| `cli` | Nim | — | on-demand bus driver for scripts/CI (`catalog`/`wait`/`call`/`install`/`doctor-runtime`) and the headless turn driver (`run` — attach to a home or `--own` one, stream or `--quiet`, optional `--export` transcript) — a pure client that never publishes `reg.publish`, so it never appears in `catalog` and `cli wait cli` can never succeed |
 | `console` | Nim | — | on-demand bus viewer (renders every envelope on stdout) |
 | `observe` | Nim | optional | bounded live bus ring, listen/trace probes, safe capture export, and NATS monitoring (see [Observation and logs](#observation-and-logs)) — its twelve model-facing tools are on demand (plus the hidden `observe_config` owner tool) and none declares `x-harness.effect`, so the fabric batch host schedules even `observe_events`/`observe_logs` as writes |
 | `logfile` | Nim | optional | rotating JSONL sink and bounded persisted-log search (see [Observation and logs](#observation-and-logs)) — both model-facing tools are on demand (plus the hidden `logfile_config` owner tool) and neither declares `x-harness.effect`, so the fabric batch host schedules even `logfile_search` as a write |
@@ -242,6 +243,9 @@ exported) and stdin, and descriptors above stderr closed before the spawn. A
 fresh shell per call means `cd` does not persist; `cwd` (the conversation
 workspace) is realized as `cd -- <cwd> || exit $?`, so a missing workspace
 directory fails the call instead of running somewhere else.
+A call dispatched inside a live turn also gets session provenance exported over
+that environment (`NIF_SESSION_ID`, `NIF_MODEL`, `NIF_PROVIDER`,
+`NIF_REASONING_LEVEL`); see [Command provenance](#command-provenance).
 
 Commands optionally run inside a sandbox (the SDK's `netScoped` wrapper,
 `sdk/niffler/procutil.nim`). With `NIF_BASH_SANDBOX_MAP` set, every command —
@@ -653,7 +657,7 @@ missing binaries are skipped at boot with a warning. Rebuild them with
 | **The store** (kind table in [The store](#the-store)) | conversation headers, messages, the `provider` registry (credentials included), frozen per-conversation toolsets, the slash table, plugin/component install records, subagent job/lineage records, fabric programs, MCP server configs | durable — the harness's database |
 | **Conversation header** (`conversation` kind) | per-conversation choice: provider, providerOverride, model, modelOverride, thinking, profile, title, budgets/token meters — set through the `session` call (`/model`, `/effort` in UIs) and echoed in turn results | per conversation |
 | **Home / project files** | skills: workspace `.agents/skills` > `~/.agents/skills` > bundled `skills/` (compiled fallback); LSP registry `~/.config/niffler-lsp/servers.json` (`NIF_LSP_REGISTRY`) | durable, user-editable |
-| **Edit undo + seen state** | Not a home file any more: one **store document per (conversation, file)** — kinds `edit-undo` (last pre-edit bytes, for `undo_last_edit`) and `edit-seen` (observed digest/size/lines, for unchanged-read stubs and the `E_STALE` gate), ids `<session>:<absolute path>`. Scoped to the conversation that owns them and deleted with it (`conversation_delete` sweeps both kinds). They used to share `$XDG_CONFIG_HOME/niffler-edit/undo.json`, rewritten in full on every mutation — machine-global, unbounded, and the reason a 27-file bulk replacement once held the edit component's pump for 53 s. Deleting the documents loses only undo history and read stubs, never file content | durable, store-backed |
+| **Edit undo + seen state** | Not a home file any more: one **store document per (conversation, file)** — kinds `edit-undo` (last pre-edit bytes, for `undo_last_edit`) and `edit-seen` (observed digest/size/lines, for unchanged-read stubs and the `E_STALE` gate), ids `<session>:<absolute path>`. The same shape carries the **skills load ledger** — kind `skill-load`, ids `<session>:<skill name>` — which is what makes `skill_load` idempotent per conversation. All three kinds are scoped to the conversation that owns them and deleted with it (`conversation_delete` sweeps them). `edit-undo`/`edit-seen` used to share `$XDG_CONFIG_HOME/niffler-edit/undo.json`, rewritten in full on every mutation — machine-global, unbounded, and the reason a 27-file bulk replacement once held the edit component's pump for 53 s. Deleting these documents loses only undo history, read stubs and load notices, never file content | durable, store-backed |
 | **`var/`** (gitignored) | `bin/` built binaries, `logs/` bus JSONL and per-component JSONL (`.1`…`.N` rotations) plus child logs, `models/` catalog cache, `nats-url`/`nats-pid` bus claiming, `processes/` spools (`pN.out`/`pN.err` per start, wiped at boot; ids continue from the persisted counter instead of restarting at `p1`), `repomap-tags/` per-file tags cache (`{mtime, tags}` JSON keyed by the sha1 of the absolute path; empty results are never cached), `fetch/`, `captures/`, `store.db` (the SQLite engine's file — the only file-backed engine) plus its `.lock`, which exactly one `store` process may hold at a time | mixed durable state and regenerable output; never delete wholesale |
 | **Browser localStorage** | display only: reasoning/tool-card detail levels, locale (`niffler-think`, `niffler-tools`) | per browser |
 | **Repo files** | `manifest.yaml` (shipped component registry), `skills/` (bundled skills), build files (`config.nims`, `*.nimble`, `Makefile`) | versioned |
@@ -734,7 +738,8 @@ see [The `.env` file](#the-env-file)) and inherit core's environment. `NIF_BIN_D
 | `NIF_LSP_BIN_DIRS` | extra directories searched for server binaries beyond PATH (colon-separated; a leading `~` means your home directory) | — |
 | `NIF_TRAFILATURA` | Trafilatura executable path/name; `off` disables external extraction | auto-detect `trafilatura` on `PATH` |
 | `NIF_LOG_LEVEL` | SDK structured-log publication threshold (`debug`, `info`, `warn`, `error`). Core's `--log=<level>` flag sets it for core and every component it spawns | `info` |
-| `NIF_RECONNECT_GRACE_S` | seconds a Nim or Go SDK component tolerates an unreachable bus before it **re-attaches**: re-resolve the URL (`NIF_NATS_URL` → `$NIF_ROOT/var/nats-url`, so a core restarted on a new port is found; components never fall back to a guessed well-known port), validate that the answering core serves this root before subscribing, redial (with exponential backoff in Nim), rebuild every subscription and re-publish `reg.publish`; a refused candidate is retried on the next discovery pass instead of joined. Deliberately above the NATS client's own reconnect budget (~2 min), so a shorter outage never triggers it; a value that is not a positive number leaves the default. The TypeScript SDK does not re-attach yet | `180` |
+| `NIF_RECONNECT_GRACE_S` | seconds an SDK component tolerates an unreachable bus before it **re-attaches**: re-resolve the URL (`NIF_NATS_URL` → `$NIF_ROOT/var/nats-url`, so a core restarted on a new port is found; components never fall back to a guessed well-known port), validate that the answering core serves this root before subscribing, redial (with exponential backoff in Nim), rebuild every subscription and re-publish `reg.publish`; a refused candidate is retried on the next discovery pass instead of joined. Deliberately above the NATS client's own reconnect budget (~2 min), so a shorter outage never triggers it; a value that is not a positive number leaves the default. All three SDKs implement it; TypeScript measures health with a periodic `flush()` and re-resolves the same way | `180` |
+| `NIF_STUCK_REPEATS` | consecutive identical dispatches (same tool, same arguments, same result) that end a turn as `stuck`; `0` disables detection. A repeating call whose result CHANGES is progress and never trips it, and a dispatch that died with `component-exited`/`session-runner-exited` breaks the run rather than counting | `4` |
 | `NIF_NATS_DIAL_TIMEOUT` | seconds allowed for a Go SDK component's initial NATS handshake (and reattach). A relayed bus reached through `ssh … incus exec … cli relay` pays process spawn plus a fresh TCP connect before INFO arrives, which nats.go's 2 s default cannot meet; values 1–600 are honoured, anything else leaves the default | `15` |
 | `NIF_LLM_MAX_RETRIES` | additional attempts for transient LLM failures (429/5xx/overloaded/connection drop) with exponential backoff; each retry announces `ev.session.<id>.retry`. Auth/quota/bad-request errors always fail fast | `2` |
 | `NIF_LLM_MAX_STREAM_RETRIES` | additional attempts when a streamed response drops mid-flight — budgeted separately from the general case because a dropped stream may already have billed output | `2` |
@@ -796,7 +801,7 @@ see [The `.env` file](#the-env-file)) and inherit core's environment. `NIF_BIN_D
 | `NIF_LOG_RETENTION_DAYS` | days core retains child logs before sweeping | `7` |
 | `NIF_LOG_ROTATE_MB` | per-file rotation threshold for `var/logs`, checked at boot and hourly; oversized files rotate to `<name>.log.1` (one generation kept), so this is not a hard instantaneous cap | `5` |
 | `NIF_SPAWN_WAIT_MS` | how long `core.spawn` waits for the new component to register in the catalog before failing the call (clamped 250–120000); the wait ends early when the catalog records a refusal, so the knob only bounds a silent component | `5000` |
-| `NIF_TRUST` | whether this harness home may run code the checkout carries: `always` trusts it, `never` refuses, `ask` prompts on a tty (and refuses otherwise). Unset falls back to `var/home-trust` (a human's recorded answer) and then to "untrusted" — but a home that has already run (`var/store.db` + `var/logs`) stays trusted so an upgrade cannot disable a working installation. An untrusted home still boots and is inspectable; only NON-bootstrap manifest autostart components and persisted spawn records are skipped, and the boot log names each one | unset |
+| `NIF_TRUST` | whether this harness home may run code the checkout carries: `always` trusts it, `never` refuses, `ask` prompts on a tty (and refuses otherwise). Unset consults `var/home-trust` (a human's recorded answer), then treats a home that has already run (`var/store.db` + `var/logs`) as trusted so an upgrade cannot disable it, and otherwise asks on a tty (untrusted when nobody can be asked). An untrusted home still boots and is inspectable; only NON-bootstrap manifest autostart components and persisted spawn records are skipped, and the boot log names each one | unset |
 
 **Build and script knobs** — read by the scripts around the harness, never by
 components: `NIF_BIN_DIR` (bin directory `scripts/install.sh` links the PATH
@@ -1003,7 +1008,17 @@ it is the scripting face, the tty admin shell is the interactive one:
 ./var/bin/cli wait <component> [secs]        # wait for registration
 ./var/bin/cli call <tool> '<json args>'      # dispatch, print the result
 ./var/bin/cli install <repo>[@<ref>]         # plugin_install + verify
+./var/bin/cli doctor-runtime                 # check registered plugin/spawn binaries
 ```
+
+An installed plugin lives in `var/plugins/<pkg>@<ref>` as a real git
+clone, and that clone — not a development checkout elsewhere — is the
+source its `var/bin/` binary was built from. Read it when you need the
+code behind a plugin's behaviour; compare `git log -1` in the clone
+against a dev checkout before trusting either, since they drift apart
+between `plugin_update` runs. `"interactive": true` packages
+(niffler-tui) are built but not spawned, so a source change only takes
+effect after a reinstall and a human restart.
 
 `catalog` prints a leading `# harness: <root> @ <gitHash>` line naming which
 clone's core answered, then one `component: tool, tool` line per component
@@ -1024,7 +1039,12 @@ as `toolTimeouts`), falling back to 30 s when the tool declares none. An explici
 dispatched; the cli says so, naming the tool's budget, so verify the target's
 state before retrying. Name-based verification
 does not distinguish an existing accepted component from a newly started
-process with the same name.
+process with the same name. `doctor-runtime` checks the installed plugin and
+persisted spawn binaries recorded on this checkout's live harness: exit 0 means
+every recorded file exists and is executable, 1 names a missing one (a plugin
+binary points at `plugin_update`), and 2 means the registry could not be read or
+the running harness belongs to another checkout. It only reads the registry — it
+never starts, builds or repairs anything.
 
 It is a plain bus client: `cli call` dispatches straight to
 `svc.<component>.call` (only the catalog read goes through core), so its calls
@@ -1141,6 +1161,11 @@ included):
 - A tool approval that no client answers times out after 5 minutes
   (`timeoutMs`, 300 s) and is denied (the log says `timed out after Ns —
   denying`); a `/limit` keep-going question has its own shorter window (120 s).
+- A denied gated tool is remembered for the rest of the turn: a repeat refuses
+  immediately with `approval denied for tool '<name>' (already denied in this
+  turn — ask the human, or continue without it)` instead of waiting out another
+  approval timeout. The memo clears at every turn start and before a client
+  `invoke` (a fresh human interaction is still asked).
 - `NIF_AUTO_APPROVE=1` bypasses the gate (headless automation).
 - `NIF_APPROVALS_DEFAULT=auto` is the milder alternative for a resident
   instance nobody watches: it sets the gate mode of conversations nobody has
@@ -1396,12 +1421,42 @@ namespace, so `bwrap` on `PATH` says nothing about whether it works — and the
 launcher writes per-launch status the tool can report. Availability is not
 attestation of enforcement for any particular launch.
 
-What it is not: a workspace-only filesystem view or a chroot. Arbitrary host
-**reads** remain possible except for paths you mask, and the command runs as you
-with your session's authority inside that view. A guarded `run_in_background`
-call is refused rather than run unguarded (process containment on the background
-path is not implemented), and the guard cannot be combined with the benchmark
-container map (`NIF_BASH_SANDBOX_MAP`). Seatbelt (macOS) is **not implemented**.
+What it is not: a workspace-only filesystem view or a chroot. Under `compat`
+arbitrary host **reads** remain possible except for paths you mask, and the
+command runs as you with your session's authority inside that view. A guarded
+`run_in_background` call is refused rather than run unguarded (process
+containment on the background path is not implemented), and the guard cannot be
+combined with the benchmark container map (`NIF_BASH_SANDBOX_MAP`). Seatbelt
+(macOS) is **not implemented**.
+
+### Conversation sandbox policy (`session {sandbox}`)
+
+Separately from the operator env guard, a HUMAN can enable a per-conversation
+policy (`session {sandbox: {enabled, addRead, addWrite, remove, expectRev}}`); a
+subagent inherits it at birth and can never widen or disable it. When it is
+enabled, TWO seams act on it:
+
+- **the shell guard** — any foreground `bash` call is launched through the
+  launcher with strict reach, the policy's write roots writable, its read-only
+  roots bound read-only (`--ro-allow`), and its deny basenames masked.
+- **the in-process file tools** — `read`, `edit`, `write`, `replace_across`,
+  `undo_last_edit`, `grep` and `files` declare `x-harness.sandbox` and decide
+  every open and create through one shared gate (`sdk/niffler/fsgate.nim`): a
+  path must resolve inside the read roots to be read and the write roots to be
+  written, an exact deny basename is hidden anywhere inside them, and an
+  unreadable policy refuses everything rather than falling open. `grep`/`files`
+  also refuse a search root outside the roots and filter returned lines, since a
+  traversal can reach files no argument names. A refusal arrives as a normal tool
+  error beginning `[E_SANDBOX]` that names the policy, so it is reported rather
+  than retried.
+
+Everything else keeps its existing reach: `git`, `lsp`, `repomap`, MCP servers
+and the builder are not yet governed by the policy, and no kernel boundary is
+claimed — this is the tools' own reach, checked on resolved paths before the
+open, so it is a boundary against mistakes and ordinary probing rather than a
+race-proof one. `session` status therefore still reports `enforced: false` for
+the conversation as a whole and names the enforcing halves in
+`seams {filesystem, shell}`.
 
 `bash_sandbox_status` (on demand, read-effect) reports whether the guard is
 configured, which backend the host can actually enforce and why, and repeats the
@@ -1448,7 +1503,8 @@ against the byte-sniffed MIME allowlist (a component's claim is a hint, the
 bytes decide), capped (4 per tool result, 4 MB each, 4.5 MB per message),
 stored as `attachment`/`attachmentdata` documents addressed under the message
 that carries them, and materialized into the provider request by the one
-shared projection rule — newest-first within `NIF_ATTACH_BUDGET`, older
+shared projection rule — newest-first within the `core.attachBudget` setting
+(`NIF_ATTACH_BUDGET` is the migration fallback), older
 images replaced by a text marker naming the file. A malformed or oversized
 `images` array never fails a turn: the refusal is appended to the tool's own
 text (`[images from this result were not attached: …]`) so the model learns
@@ -1521,6 +1577,16 @@ separate replaceable component — [COMPACTION.md](COMPACTION.md)):
   [Images](#images-dropped-and-tool-produced) for what core does with it).
   Both fields are absent when nothing determined it, and absence is never read
   as "text-only".
+
+- **Controls work while a turn is running.** Model, provider, thinking
+  effort, approvals, limits, roots and the title are applied immediately even
+  mid-turn and report `appliesTo: "next-turn"` — the running turn keeps the
+  settings it started with, so you no longer have to stop a turn to switch
+  model or grant a root. A granted root is the one that can take effect inside
+  the running turn, from its next tool call. `cwd`, `isolation`, `sandbox`,
+  compaction and a new prompt still wait for the turn to finish, and a bare
+  status read is still refused mid-turn (docs/WIRE.md "Controls while a turn is
+  running").
 
 - `session {roots: {add?: [path], remove?: [path]}}` is how the **human**
   widens a conversation's workspace set — the fix for `[E_WRITE_OUTSIDE] … is
@@ -1646,8 +1712,9 @@ separate replaceable component — [COMPACTION.md](COMPACTION.md)):
   than 90% of the window — core executes a bounded ladder: deterministic
   prune (tool results and past-turn reasoning) + the stale-read stub →
   configured compactor (one replay if it fails without a verdict) →
-  derivable-result stub (`NIF_STUB_DERIVABLE=0` disables it) → proportional
-  oldest-complete-turn trim → explicit `context-recovery-required`. A refusal
+  derivable-result stub (`core.stubDerivable`, or `NIF_STUB_DERIVABLE=0`,
+  disables it) → proportional oldest-complete-turn trim → explicit
+  `context-recovery-required`. A refusal
   admission did not foresee (a provider whose real ceiling is below its
   catalog window, or one that counts the completion budget) runs the same
   ladder against the numbers the refusal itself supplied, and asks for a
@@ -1704,7 +1771,9 @@ separate replaceable component — [COMPACTION.md](COMPACTION.md)):
   `NIF_COMPACTION_MAX_SUMMARY_TOKENS` bound each attempt. The seam is a
   versioned contract: a candidate tool is called with `{version: 1, sessionId,
   attemptId, trigger, snapshot: {ref, generation, canonicalHigh, digest},
-  budget: {…}}` and answers either `{version: 1, status: "declined", attemptId,
+  budget: {…}}` — plus an optional `goal: {text, authoritative: true,
+  revision}` when the conversation's objective governs — and answers either
+  `{version: 1, status: "declined", attemptId,
   reason}` with one of the three stable reasons (`no-useful-cut`,
   `input-budget-exceeded`, `indivisible`), or `{version: 1, status:
   "candidate", attemptId, baseGeneration, snapshotDigest, cutBefore, covered,
@@ -2052,6 +2121,29 @@ discovery](#progressive-tool-discovery)). Loading a skill appends its text
 to history — nothing here rewrites the frozen prompt prefix, so a
 `skill_load` costs a cache read, not a cache miss.
 
+A conversation that already holds a skill gets a **notice, not a second
+copy**. `skill_load` and `skill_resource` (the two progressive-disclosure
+pulls) are idempotent per conversation: each delivery is recorded as a
+`skill-load` store document (`<session>:<skill name>`, or
+`<session>:<skill name>:<resource path>` one level down, holding the
+delivered text's digest — swept with the conversation by
+`conversation_delete`), and a repeat with byte-identical content answers
+`alreadyLoaded: true` with a short `[already loaded] …` text instead of
+re-dumping it. That is the cheaper answer for the cache (a one-line tool
+result instead of a full body) and the better instruction for the model
+(follow the copy in hand rather than re-reading a guide). The comparison is
+of *content*, not of name, so a skill or resource that changed on disk after
+it was loaded is served fresh; `force: true` re-delivers unconditionally, for
+a conversation whose copy a compaction step has since elided. Store failures
+read as "never delivered" and never fail the call — the worst case is the
+duplicate this replaces. `skill_list` and `skill_resources` mark each entry
+`loaded: true` when the conversation already holds exactly that text, so the
+model can see what is safe to skip before asking; `skill_audit` and
+`skill_search` are untouched (an audit is about the disk, a search about the
+network). The catalogue's marking read runs under a 300 ms budget and simply
+leaves entries unmarked when the store cannot answer — advisory information
+is never worth stalling a listing for.
+
 Skills resolve by name in this order:
 
 | Source | Directories |
@@ -2086,11 +2178,11 @@ wins by name, so a checkout is unaffected by the fallback.
 
 | Tool | What it does |
 |---|---|
-| `skill_list {query?, source?}` | available skills (name, description, version, license, tags, allowedTools, source, dir — `license`/`allowedTools` are inert metadata); filter by substring or source; compiled-in fallback entries report dir `(baked)` |
+| `skill_list {query?, source?}` | available skills (name, description, version, license, tags, allowedTools, source, dir — `license`/`allowedTools` are inert metadata; `loaded` is true when this conversation already holds that exact body); filter by substring or source; compiled-in fallback entries report dir `(baked)` |
 | `skill_search {query, owner?}` | online search of the skills.sh registry (the `npx skills find` backend): name, repo source, install count, slug and url (at most 20 hits per call; a query under 2 characters is refused before any network call, and a failed call returns the HTTP error text); the `source`+`name` pair feeds `skill_install` directly |
-| `skill_load {name}` | the skill's markdown body (frontmatter comes back as fields) + its resource list into the conversation (the load mechanism); a body over 200 000 bytes is truncated with `truncated: true` |
-| `skill_resources {name}` | the skill's `references/`, `scripts/`, `assets/` files, one level deep — a file in `references/sub/x.md`, or a symlinked file, is neither listed nor readable |
-| `skill_resource {name, path}` | read one resource on demand |
+| `skill_load {name, force?}` | the skill's markdown body (frontmatter comes back as fields) + its resource list into the conversation (the load mechanism); a body over 200 000 bytes is truncated with `truncated: true`. **Loading is idempotent per conversation**: asking again for a skill whose body this conversation was already served returns `{alreadyLoaded: true, text: "[already loaded] …"}` — the resources list, no second copy of the body (its digest, not just its name, is what is compared, so a skill edited or re-installed since is delivered fresh); `force: true` re-delivers it anyway, for when a compaction step has elided the body |
+| `skill_resources {name}` | the skill's `references/`, `scripts/`, `assets/` files, one level deep — a file in `references/sub/x.md`, or a symlinked file, is neither listed nor readable; `loaded` marks the ones this conversation already read |
+| `skill_resource {name, path, force?}` | read one resource on demand; like `skill_load`, a resource this conversation already read answers `{alreadyLoaded: true, text: "[already loaded] …"}` instead of a second copy (digest-compared, `force: true` re-reads) |
 | `skill_audit` | read-only, unmerged inventory of every SKILL.md on disk — plus names served only by the compiled-in fallback (dir `(baked)`): marks the active winner per name and every shadowed/invalid copy (invalid = unreadable SKILL.md, unparseable frontmatter, or no name even after falling back to the directory name — a SKILL.md that omits `name:` is accepted under its directory's name; discoveries merge in `skill_list`, so shadowing is only visible here) |
 | `skill_install {repo, skill?, global?}` | clone a git repo, copy the chosen SKILL.md tree into `~/.agents/skills` (default) or `<conversation workspace>/.agents/skills` |
 | `skill_remove {name}` | delete a skill from a Niffler-managed directory only |
@@ -3277,6 +3369,12 @@ store record, written by its own tool. The optional `config` component adds
 discovery, validation and one editing API on top, so neither a human nor a model
 has to know which component owns which knob.
 
+Core and `heartbeat` own declared domains too. `config_patch core` sets
+`attachBudget`, `emptyReplyRetries` and `stubDerivable` (`next turn`
+application); `config_patch heartbeat` sets `enabled`, `tickMs` and `maxPerDay`
+(`immediate`). Each keeps its historical `NIF_*` spelling as the migration
+fallback, so a deployment that never patches the domain behaves as before.
+
 An owner publishes a *declaration* at startup (`config_declare`, hidden —
 infrastructure, not a model tool): a stable domain id, its store kind, the tool
 that answers `get`/`patch`/`reset`, a JSON Schema subset for the values, and
@@ -4054,8 +4152,11 @@ Use `heartbeat_set {id, session, prompt, intervalSec}` to schedule turns,
 `heartbeat_list` to inspect them and `heartbeat_remove` to remove a schedule.
 Mutating tools require approval. Busy conversations skip ticks, never queue.
 
-`NIF_HEARTBEAT=0` pauses execution; `NIF_HEARTBEAT_TICK_MS` defaults to 30000;
-`NIF_HEARTBEAT_MAX_PER_DAY` defaults to four turns per record per rolling day.
+`enabled`, `tickMs` and `maxPerDay` are the declared `heartbeat` domain
+(`config_patch heartbeat`), applied immediately. Their historical spellings are
+the migration fallback: `NIF_HEARTBEAT=0` pauses execution,
+`NIF_HEARTBEAT_TICK_MS` defaults to 30000, and `NIF_HEARTBEAT_MAX_PER_DAY`
+defaults to four turns per record per rolling day.
 The runner independently validates the record and records admission before
 inference. Scheduling reserves attempts before publishing, so a crash can lose
 a tick rather than duplicate work. Status reports attempts, not completion;
@@ -4117,7 +4218,10 @@ hover answers, broken file → errors), the repomap check maps a throwaway
 workspace and asserts both append gates fire, the store runs a full
 put/get/rev/list/del roundtrip on its engine. Quick mode stays cheap
 (binary resolution only); useful as a CI liveness gate or a first
-diagnostics step. The UIs expose it as `/doctor`. The report also carries a
+diagnostics step. The UIs expose it as `/doctor`. The `doctor` tool declares
+its own 240 s transport budget (`x-harness.timeoutMs`, published as
+`toolTimeouts.doctor`) so a client awaiting it directly waits for a deep pass
+instead of applying the control-plane norm. The report also carries a
 rendered Markdown table in `text` (what `/doctor` displays), and `ask: true`
 adds a `userMessage` (the docs/WIRE.md convention) so the client submits an
 interpretation request as a user turn.
@@ -4924,26 +5028,26 @@ The NATS client reconnects transparently to the same URL, but a bus that stays
 down past its reconnect budget — or a harness restarted on a new port — used to
 leave a component **alive but deaf**: its subscriptions never delivered again,
 no `reg.depart` was sent, and the catalog kept advertising tools nothing could
-reach, so recovery meant killing the process. The Nim and Go SDKs now watch
-connection health (a `Flush` probe every 2 s) and, once the connection has been
-unhealthy for `NIF_RECONNECT_GRACE_S` (default 180 s, deliberately above the
-client's own patience), **re-attach**: re-resolve the bus URL (`NIF_NATS_URL`,
+reach, so recovery meant killing the process. The Nim, Go and TypeScript SDKs
+now watch connection health (a flush probe every 2 s; TypeScript uses a
+periodic `flush()`) and, once the connection has been unhealthy for
+`NIF_RECONNECT_GRACE_S` (default 180 s, deliberately above the client's own
+patience), **re-attach**: re-resolve the bus URL (`NIF_NATS_URL`,
 then this root's `var/nats-url` — never a well-known-port guess), validate
 every candidate against the core's advertised root before any subscription
 exists (the same rule as the first connection), redial (with exponential
-backoff in Nim; Go keeps retrying discovery on its health tick when a
-candidate is refused), rebuild every subscription (call, event and tap) and
-re-publish `reg.publish` — no process restart. A refused candidate is skipped
-and retried, never subscribed; a component whose bus is gone fails explicitly
-as "nowhere to go" instead of migrating onto whatever harness answers the
-well-known port.
+backoff in Nim and TypeScript; Go keeps retrying discovery on its health tick
+when a candidate is refused), rebuild every subscription (call, event and tap)
+and re-publish `reg.publish` — no process restart. A refused candidate is
+skipped and retried, never subscribed; a component whose bus is gone fails
+explicitly as "nowhere to go" instead of migrating onto whatever harness
+answers the well-known port.
 
 A component that deferred its announce (the Go SDK's `DeferAnnounce`, e.g.
 `mcp-bridge`) must re-publish its own contract on the fresh connection, since
 it may have drifted while disconnected; register it with `onReattached`
-(`OnReattached` in Go). Ordinary components need no hook — the re-attach
-already re-announced their frozen contract. The TypeScript SDK does not
-re-attach yet.
+(`OnReattached` in Go, `onReattached` in TypeScript). Ordinary components need
+no hook — the re-attach already re-announced their frozen contract.
 
 ```nim
 proc onReattached*(c: Component, handler: ReattachedHandler): Component
@@ -4951,6 +5055,10 @@ proc onReattached*(c: Component, handler: ReattachedHandler): Component
 
 ```go
 func (c *Component) OnReattached(h func(*Component)) *Component
+```
+
+```ts
+onReattached(handler: (c: Component) => void | Promise<void>): this
 ```
 
 The re-attach above fires only after the grace elapses. A Go client that must
@@ -5019,6 +5127,18 @@ runner's `session: llm call dur=`. The `llm` line lands in
 `.log`, and session timing goes to `var/logs/session-<id>.log`
 (see `bench/README.md`, "Model-call overhead").
 
+#### A component died mid-call
+
+A tool call whose component loses its last live replica is completed with
+`[component-exited] <comp> died while '<tool>' was in flight — the call was
+lost with it. The conversation is intact: once <comp> re-registers, retry the
+call.` It arrives within a couple of seconds, not after the tool's cap, and it
+is a different thing from a timeout: the work stopped because the process
+died. Retry once the component is back (the supervisor restarts an
+`on-failure` child on its own). A component that is merely slow, or a replica
+group that still has a live member, keeps its full timeout — presence, never a
+timer, is the signal.
+
 ### Monitoring
 
 When core spawns nats-server it uses distinct loopback client and HTTP ports,
@@ -5041,6 +5161,42 @@ A reused or remote bus has no discoverable HTTP endpoint; configure
 `NIF_OBSERVE_MONITOR_URL` explicitly. `NIF_NATS_SPAWN=1` forces an isolated
 core-owned bus on a random port (primarily for tests and diagnostics) —
 never 4222; an explicit `NIF_NATS_URL` in the environment wins.
+
+#### A spawned bus is supervised
+
+A bus core **spawned** is a supervised resource. Core's idle loop checks it on
+every pass; if it dies (OOM killer, a stray `pkill -f nats-server`, a crash)
+core respawns it **on the same client port** and rewrites `var/nats-url`,
+`var/nats-monitor-url` and `var/nats-pid`. The same port matters: every child
+inherited a pinned `NIF_NATS_URL` from core's environment, and all three SDKs
+re-attach to exactly that address, so a respawn on a new port would strand
+them. Three failed attempts end core with a non-zero exit and a legible reason
+rather than leaving a harness nothing can reach.
+
+A bus core **attached to** — an explicit `NIF_NATS_URL`, a remote gateway, a
+bus it found already running — is never respawned: it is not ours to restart.
+Shutdown disables the watcher before stopping the bus, so a normal exit never
+starts one nobody will stop (`var/nats-pid` is removed as before).
+
+#### Command provenance
+
+A command run through `bash` inside a live turn can see what drove it, exported
+into the child's environment (issue #101):
+
+| variable | value |
+|---|---|
+| `NIF_SESSION_ID` | the conversation id the command was dispatched for |
+| `NIF_MODEL` | the model the turn actually resolved and used |
+| `NIF_PROVIDER` | that model's provider |
+| `NIF_REASONING_LEVEL` | the turn's thinking effort, when one is set |
+
+The values come from the runner's *resolved* turn identity, so
+`env | grep NIF_` in a command is truthful, and a script can call back into the
+harness (`cli call ...`) or tag its output with its own provenance without the
+model pasting an id into the command string. A value the turn never resolved is
+absent rather than empty, and a direct `cli call bash ...` — which is not inside
+a turn — gets none of them. They are child-process environment only: nothing
+enters the system prompt, a tool schema or the cached request prefix.
 
 A request carries a whole conversation, so the bundled bus is started with
 `max_payload: 8388608` (8 MiB — about 2M tokens of JSON; above that
@@ -5090,13 +5246,13 @@ guide with nudge phrasing and worked examples:
 | `fabric_help {topic?}` | Read the Fabric guest reference and worked-example sources from inside the component; an empty `topic` returns the reference plus the example index, a topic returns that program. Discover-only: reach it through `discover` + `invoke` when you are about to write a program, so you never have to locate component files. |
 | `agent_run {task, session?, close?, fork?, model?, modelTier?, thinking?, tools?, maxRounds?, maxCalls?, maxTokens?, timeoutMs?}` | Run a task in a subagent session and return its final reply. Without `session` it starts a **fresh** child (own runner, own loop): its `model`/`modelTier`/`thinking`/`tools`/budgets come from this call and freeze at its first turn, exactly as a continuation's were. With `session` (a previously returned `sessionId`) it gives that **existing child another turn** — its conversation, model, thinking, tools and budgets are frozen at its first turn, so the caller's model/thinking/tools/budget arguments are ignored and the result reports the child's `effective` controls; the child must belong to this conversation, must not be closed, and must not be mid-turn (that refuses with `code: "busy"` — use `agent_spawn` to queue instead). Optional per-job budgets on fresh runs: `maxRounds` (tool rounds per turn, 1–`NIF_MAX_TURN_ROUNDS`), `maxCalls` (total tool dispatches, 1-500), `maxTokens` (cumulative tokens) — exhaustion ends the turn as a budget-exhausted failure. `model` is an exact id, while `modelTier` (`weak`/`medium`/`strong`) resolves through `NIF_AGENT_MODEL_*` and is clamped to the parent's tier — the two are mutually exclusive. `close: true` retires the child after this turn (nothing is deleted; later continuations refuse). |
 | `agent_spawn {task, session?, close?, fork?, model?, modelTier?, thinking?, tools?, maxRounds?, maxCalls?, maxTokens?, timeoutMs?}` | Start the same kind of task in the background; returns `{jobId, sessionId}` immediately. Without `session` it starts a fresh child; with `session` it **queues** another turn for an existing child (same frozen-controls rules as `agent_run`, but a mid-turn child is fine — the turn runs next; only the lineage parent may continue). `close: true` retires the child after the queued/background turn settles. `timeoutMs` is the job budget: once exceeded the job is cancelled (agent_stop semantics) the next time it is observed. |
-| `agent_status {jobId}` | Non-blocking durable job lookup (running/done/failed/stopped + reply or error). |
+| `agent_status {jobId}` | Non-blocking durable job lookup (running/done/failed/stopped + reply or error, plus the adjudicated completion-claim `check`/`falseCompletions` when applicable). |
 | `agent_wait {jobId, timeoutMs?}` | Block until a background job is terminal; late waits read the durable record. |
 | `agent_stop {jobId}` | Cancel a running job for real: the child's LLM request is aborted, its turn ends promptly, and an in-flight bash command is killed (whole process tree). The terminal record says "stopped". |
 | `agent_steer {session_id, message}` | Inject a message into a running background job's turn (drained between LLM rounds). |
 | `agent_ask {session, question, timeoutMs?}` | Ask a child a question and get its answer. An idle child answers directly — this is an ordinary continuation (`timeoutMs` bounds the wait, default 300 s) — while a **mid-turn** child cannot start a second turn, so the question is queued as parent mail and arrives with its next continuation (the result says `queued: true`, `deliveredVia: "next-turn"`). The same lineage authorization as `agent_run` applies: unknown, foreign and closed children refuse. Approval-gated. |
 | `agent_list {scope?}` | The caller's subagent roster, derived from the durable lineage: one row per child with its `sessionId`, `jobId`, `task`, and a residency-based `status` — `running` (working now), `idle` (resident between turns), `ready` (storage only; **resumable, not finished**). `scope: "descendants"` walks the whole tree below you, while the default `children` is the depth-1 view; real nesting exists once `NIF_AGENT_MAX_DEPTH` is raised above 1. You are told when a child settles, so this is for orientation, not polling. |
-| `agent_notices {session?, peek?}` | Drain this conversation's pending subagent **settlement notices** — one entry per background child that finished, was stopped, or failed. Notices are delivered automatically (see below); this is for notices that arrived while the conversation was idle, and `peek` looks without consuming. |
+| `agent_notices {session?, peek?, ack?}` | List this conversation's pending subagent **settlement notices** — one entry per background child that finished, was stopped, or failed, each carrying its `noticeId`. Reading never consumes: `ack: <noticeId>` retires one notice, and the turn drain sends that ack itself only after the transcript append committed (a publish the runner never folded therefore cannot lose a notice). `peek` is accepted for compatibility. |
 
 ### Settlement notices
 
@@ -5118,7 +5274,26 @@ and it is a *pointer*, not the reply:
   model never has to poll;
 - either way the notice carries a bounded `summary`, `replyBytes` (the
   untruncated length) and `fullReplyIn: "agent_status"`, because the full
-  reply is already durable in the `agentjob` record and one call away.
+  reply is already durable in the `agentjob` record and one call away;
+- the settlement also **adjudicates completion claims**: before delivery the
+  `agent` component checks a reply's "ran the tests" / "wrote that file"
+  statements against the durable receipts the host kept (`toolreceipt`), and
+  when a claim is checkable adds `check` (rendered `corroborated` /
+  `contradicted` / `unverified` with any downgrade), `checkCounts`
+  (`contradicted`, `checked`) and — only when a receipt refuted a claim —
+  `falseCompletions`. The verdict precedes the prose, so a parent that reads
+  only the summary already knows what did not check out; `agent_status`
+  re-derives it on demand. A verdict only **downgrades** — it never turns a
+  settlement into a failure — and a prose-only or advisory child carries no
+  check (see
+  [WIRE.md](WIRE.md#completion-claims-toolreceipt-false_completions)).
+
+A publish is an attempt, not a delivery: both lanes only read the durable
+record, and it is retired by an ack the runner sends **after** the append
+committed (`ackedAt`). A turn cut off between the publish and the append, or a
+mid-turn publish the runner never folded, leaves the notice pending — the
+parent's next turn folds it, exactly once (deduplicated against the
+transcript, including history compaction removed from the projection).
 
 Notices are best-effort: an unreachable store or agent component costs a
 notice, never a turn.
@@ -5385,8 +5560,8 @@ arguments…}` — approval-gated, like every `spawn`.
 ## Recovery
 
 `var/` contains durable store and benchmark data alongside build output.
-`make clean` deletes only `var/bin/`, `var/nimcache/` and `nimcache/`;
-never delete `var/` wholesale; and a `store` that
+`make clean` deletes only Make-owned binaries and compiler caches; plugin
+binaries stay in `var/bin/`. Never delete `var/` wholesale. A `store` that
 refuses to start means another process still holds the lock
 (`var/store.db.lock`), not a stale file: `make down`
 or kill the stale store and the kernel releases it. If the agent
@@ -5451,7 +5626,11 @@ only a subset — this table is the complete list):
 | `approval` | `<sessionId>:<key>` | a client's "don't ask again" grant (keyed by tool, or `tool:<digest>` for program-shaped calls); core reads it to skip the approval gate |
 | `contextreceipt` | `<convId>:<requestId>` | the request-scoped receipt of an overflow-recovery attempt, written before it is spent and updated with the outcome |
 | `compaction_input` | `<convId>:<attemptId>` | the paged pre-compaction snapshot the compaction component verifies and the runner commits from (pages are `<id>:p<idx>`). Transient: deleted as soon as the attempt settles, and pages orphaned by a crashed or timed-out attempt are swept after 600 s — nothing may treat it as durable (only `context_projection` is) |
-| `toolpairrepair` | `<convId>` | the durable record of tool-call pairing repairs: `{appliedThrough, count, firstAt, at, repaired: [{action: "synthesized"|"dropped"|"lost", callId?, id?, toolCallId?, name?, assistant?, at}]}`. Written when a load had to repair the projection (a tool result that never reached the store, or one answering a call that is gone) and when a turn's own write failed (`action: "lost"`, with the id the write consumed). Merged by call id / message id, so re-deriving the repair adds nothing; canonical history is never rewritten. Reported by `context_status` as `toolPairRepair` (see [WIRE.md](WIRE.md#tool-call-pairing-repaired-projections)) |
+| `toolpairrepair` | `<convId>` | the durable record of tool-call pairing repairs: `{appliedThrough, count, firstAt, at, repaired: [{action: "synthesized"|"dropped", callId?, id?, toolCallId?, name?, assistant?, at, dispatched?, replay?}]}`. A synthesized entry names `dispatched`/`replay` when a surviving `toolintent` record proved the call was issued. Written when a load had to repair the projection (a tool result that never reached the store, or one answering a call that is gone); a canonical append the store does not confirm stops the turn instead of being recorded after the fact. Merged by call id / message id, so re-deriving the repair adds nothing; canonical history is never rewritten. Reported by `context_status` as `toolPairRepair` (see [WIRE.md](WIRE.md#tool-call-pairing-repaired-projections)) |
+| `toolintent` | `<convId>:<turnId>:<callId>` | one IN-FLIGHT tool call: `{conversationId, turnId, callId, tool, component, argsDigest, replay, startedAt}`, written immediately before the call is published and deleted once its result is committed (or, at the next load, once its fate is reported). Its presence is PROOF the call was dispatched — the load-time tool-pair repair uses it to say "this call may already have run" instead of warning generically, and the tool's `x-harness.replay` answer decides whether re-issuing is described as harmless. Its absence is not proof of the opposite (the write is best-effort). Best-effort, never fails a turn, swept with the conversation; reported by `context_status` as `dispatchIntents` (see [WIRE.md](WIRE.md#tool-dispatch-records-toolintent)) |
+| `costMicroUsd` / `costUnpriced` (header fields, not a kind) | the conversation doc | the cumulative spend of a conversation in exact **micro-dollars**, plus a **sticky** flag that says at least one response used a model with no catalog price — in which case the total is UNKNOWN and never presented as a number (a `$0.00` would claim the run was free). Written by the turn loop beside `promptTokens`/`cacheRead`, recovered on resume, exposed by `session_info` as `cost {unpriced, microUsd, usd}` and by `/limit {costUsd}` as a per-turn soft budget ([WIRE.md](WIRE.md#cost-accounting-cost-limitscostusd)) |
+| `toolreceipt` | `<convId>:<turnId>:<callId>` | what the HOST observed about a settled write-effect or command tool call: `{kind: "command"\|"write", tool, path?, command?, ok, failedCmd?, callId, turnId, effect, replay, at, error?}`. Unlike `toolintent` (a window marker, deleted when the result commits) a receipt is KEPT: it is the durable answer to "did this child really run that command?", and the evidence a subagent's completion claim is adjudicated against (`false_completions`). Holds only what the adjudicator needs — never the raw arguments — and is written best-effort, so its absence means "cannot be checked", never "contradicted". Swept with the conversation (see [WIRE.md](WIRE.md#completion-claims-toolreceipt-false_completions)) |
+| `goal` | `<convId>:current`, `<convId>:rev<6-digit>` | the durable objective record (issue #52): `{version, objective, constraints[], acceptance[], status, revision, updatedAt, updatedBy}` plus an append-only revision history. The authoritative copy of what a conversation was ASKED to do, kept outside the summarized span so compaction CITES it rather than paraphrasing it. Declared, never inferred; a model may not overwrite a record a human corrected. Reported by `goal_status` (see [WIRE.md](WIRE.md#the-objective-record-goal)) |
 | `context_projection` | `<convId>` | one document per conversation — the committed context projection (`version`, `generation`, `canonicalHigh`, `renderer`, the normalized `checkpoint`, the durable `covered` canonical range, the `retained` ids, `prunes`, `measurements`, `provenance`) a runner reuses after compaction. Written once with `expectRev` on the previous generation; it is the source of truth a restart rebuilds the provider view from, and the recall resolver reads its `checkpoint`/`generation` when a notice names a `checkpoint` ref |
 | `spill` | `<convId>:<n>` | an oversized tool result promoted out of the context window, addressable with `context_recall {"ref": {"source": "spill", "id": "…"}}`. Promotion is best-effort at append time (a failure keeps the temp-file pointer and adds no ref); a missing, empty or malformed spill document is refused loudly instead of answered as an empty success, and the prune gate re-verifies the document before pruning, so a broken spill can never cost the last copy |
 | `attachment` | `<messageId>:a<i>` | one image's METADATA (message id, MIME, dimensions, original name) — deliberately pixel-free, because a `list` page of this kind is how attachments are enumerated and a page carrying pixels exceeds the bus payload limit after two images. Written before the message that refs it; the message id is a user turn's when a human dropped the image and a TOOL message's when a tool returned it (see [Images](#images-dropped-and-tool-produced)). Swept by `conversation_delete` |
@@ -5461,6 +5640,7 @@ only a subset — this table is the complete list):
 | `edit-undo` | `<session>:<absolute path>` | the last pre-edit bytes of a file, for `undo_last_edit` (single-level, per conversation + file). Written *before* the edit; a failed write refuses the edit rather than lose undo history. Scoped to the conversation that owns it — a caller with no conversation (cli scripting) shares one `__standalone` scope. Swept by `conversation_delete` |
 | `edit-seen` | `<session>:<absolute path>` | what a conversation last observed of a file (`digest`/`bytes`/`lines`/`full`), backing the unchanged-read stub and the `E_STALE` gate. A read that only confirms what the record already says writes nothing; a correction (or any mutation) writes. An unreachable store reads as "never looked" — the safe direction (see [The store](#the-store) above). Swept by `conversation_delete` |
 | `diagnostic` | `<session>:<id>` | an asynchronous LSP verdict persisted for display/storage (`{sessionId, path, bytes, text, clean, createdAt}`). A `clean: true` whole-file verdict is UI/storage-only and never enters model history — it still delivers late while a runner is idle; other verdicts also append to the transcript. Swept by `conversation_delete` |
+| `skill-load` | `<session>:<skill name>` (+ `<session>:<skill name>:<resource path>`) | the skills **load ledger**: `{skill, kind: "body"|"resource", digest, bytes, dir, source?, path?, loadedAt}` for each text this conversation was served. `skill_load` and `skill_resource` compare the digest of what they would deliver against it and answer `alreadyLoaded: true` with a short notice instead of a byte-identical second copy; changed content (or `force: true`) is delivered and the record refreshed. A store failure reads as never-delivered, so the worst case is the duplicate. Swept by `conversation_delete` |
 | `selftest` | store self-test probe | throwaway — written and deleted by the store's own self-test roundtrip |
 
 Backend is the selected engine — SQLite at `var/store.db` by default,
@@ -5662,11 +5842,13 @@ make von-up         # enable the supervised Von launcher (persisted spawn
                     # record; `make von-down` removes it again)
 make test           # the full gate: the bus-contract suite (Nim/Go only)
 make test-server    # the bus-contract suite alone (each test owns a private bus)
-make doctor         # check prerequisites
+make doctor         # report prerequisites and optional capabilities
+make doctor-build   # fail if build prerequisites are missing; no binaries needed
+make doctor-runtime # check shipped and registered executable files; no restart
 make ram            # RAM of running stacks (harness + components + nats + clients)
 make down-here      # stop this checkout's harness, components and spawned bus
                     # only — bench worktrees and other clones survive
-make clean          # remove only var/bin/, var/nimcache/, nimcache/; preserve data
+make clean          # remove Make-owned binaries and caches; preserve plugins and data
 ```
 
 - **Headless service mode** (no tty, for UIs/automation):

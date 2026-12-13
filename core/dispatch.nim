@@ -12,7 +12,9 @@ import natsnim
 import ../sdk/envelope
 import ../sdk/subjects
 import ../sdk/checkout
+import ../sdk/niffler/canonicaljson
 import ../sdk/niffler/sandboxpolicy
+import ../sdk/niffler/costmeter
 import ../sdk/niffler/procutil
 import approval
 import catalog
@@ -26,6 +28,13 @@ import uireg
 import workspace
 
 type
+  PriceBook* = ref object
+    ## Per-model catalog price, as `llm_resolve` reported it (issue #82).
+    ## A model with no entry is UNPRICED, never free: an unavailable catalog
+    ## must not read as a $0.00 turn.
+    raw*: Table[string, JsonNode]
+    parsed*: Table[string, tuple[seen: bool, price: ModelPrice]]
+
   CoreTools* = object
     nc*: NatsConnection
     cat*: Catalog
@@ -56,6 +65,14 @@ type
                                        ## the lsp component publishes on
                                        ## svc.session.<id>.diag, pumpDiag drains,
                                        ## runTurn appends — see DiagStream)
+    # --- cost meter (issue #82) ------------------------------------------
+    # A ref, like memoryStream above and for the same reason: CoreTools is an
+    # object copied by value, so a plain Table would be filled in one copy and
+    # read empty from another.
+    priceBook*: PriceBook
+                         ## the catalog `cost` block per model, as
+                         ## `llm_resolve` reported it, plus its memoized parse.
+                         ## A model with no entry is UNPRICED, never free.
     memoryStream*: MemoryStream        ## durable-memory recall channel (runners only;
                                        ## components/memory publishes on
                                        ## svc.session.<id>.memory, pumpMemory
@@ -63,6 +80,19 @@ type
     adviseStream*: AdviseStream        ## turn-bound advisory queue (runners only)
     activeTurn*: ActiveTurn            ## live turn identity (set by runTurn)
     sessionAllowlist*: ref seq[string] ## frozen per-session tool allowlist
+    liveControls*: proc(args: JsonNode): JsonNode
+      ## Runner-side hook: apply a `session` call that carries ONLY live
+      ## conversation controls (model, thinking, roots, …) while a turn is
+      ## running. Returns nil when the call is not eligible (the pump then
+      ## keeps its `busy` refusal), an {"error": …} object when the control
+      ## was refused, or the applied readback. Set by the session runner
+      ## (core/session.nim); nil in the system core, where turns do not run —
+      ## a nil hook means every mid-turn call keeps being refused.
+      ##
+      ## Why a hook: `conversation` imports `dispatch`, so the control rules
+      ## (applyLiveControls) cannot be referenced from here directly. Same
+      ## dependency rule that moved the wake-budget predicate down into
+      ## core/notices.nim (docs/research/CONTROL-MIDTURN.md).
                                        ## (empty/nil = unrestricted; set once
                                        ## by handleSessionCall, enforced at
                                        ## this gate for every dispatch)
@@ -150,6 +180,12 @@ type
   TurnCancelled* = object of CatchableError
   ComponentCallError = object of ValueError
     ## An acknowledged terminal component error, not a transport timeout.
+  ComponentExitedError* = object of IOError
+    ## The component that owns an in-flight call lost its last live replica
+    ## while the call was in flight (issue #116). Distinct from a timeout: the
+    ## work stopped because the process died, not because it was slow, so the
+    ## remedy is "wait for it to come back and retry", not "raise the cap".
+    ## The `code` a client sees is `component-exited`.
   # Turn-bound advisory channel (svc.session.<id>.advise): the expert peer's
   # request/reply surface. pumpAdvise answers each request immediately —
   # accepted only while the named turn is still live — and queues accepted
@@ -165,6 +201,15 @@ type
     session*: string         ## active conversation ("" = no live turn)
     id*: string              ## turnId of the live turn
     advisories*: int         ## accepted advisor messages this turn
+    model*: string           ## the turn's RESOLVED model ("" = unresolved)
+    provider*: string        ## the turn's resolved provider ("" = unresolved)
+    thinkingEffort*: string  ## "" (provider default) | low | medium | high | max
+    ## Provenance only (issue #101): these are the values the LLM call actually
+    ## used, so a command that prints them is truthful. They are read at
+    ## dispatch time and exported to a child process environment — never part
+    ## of the request prefix, never in a schema, so the prompt cache is
+    ## untouched. An unresolved value stays "" and is then omitted from the
+    ## child env entirely rather than exported empty or stale.
   # Nested-call proxy state (svc.session.<id>.tool): session-context tools
   # (fabric, agent) receive {session, lease} in args; the runner's pump
   # validates nested calls against the live lease before re-entering the one
@@ -286,6 +331,19 @@ const toolPairRepairKind* = "toolpairrepair"
   ## (core/conversation.nim: recordToolPairRepair). One doc per conversation,
   ## id = the conversation id. Read-only surface: `context_status`.
 
+const toolIntentKind* = "toolintent"
+  ## One doc per IN-FLIGHT tool call (issue #143), written immediately before
+  ## the call goes on the wire and deleted once its fate is settled: id =
+  ## `<convId>:<turnId>:<callId>`. Its only job is to make the crashed window
+  ## legible — a call that was issued and whose result never landed leaves a
+  ## record behind, so a resumed conversation can say "this may already have
+  ## run" instead of pretending it never started.
+  ##
+  ## Deliberately not a journal of every call: a settled call's evidence is the
+  ## transcript itself, and one doc per call kept forever would grow with
+  ## history for no reader. Records are swept with the conversation by
+  ## `conversation_delete` (ids under `<convId>:`).
+
 proc storeGetItem*(ct: CoreTools, kind, id: string,
                    timeoutMs = 5000): tuple[value: JsonNode, rev: int] =
   ## Fetch a document from the store; (nil, 0) when not-found. An
@@ -296,6 +354,153 @@ proc storeGetItem*(ct: CoreTools, kind, id: string,
     return (r{"value"}, r{"rev"}.getInt(0))
   if r{"code"}.getStr("") != "not-found":
     raise newException(IOError, r{"error"}.getStr("store get failed"))
+
+# --- core's own configuration domain --------------------------------------
+# Core is a bus citizen (svc.core.call) and `config` routes an owner request to
+# `svc.<owner>.call`, so core can own a declared domain exactly like a
+# component: `owner: "core"`, `ownerTool: "core_config"`.
+#
+# This closes the gap that kept a handful of core-enforced knobs env-only.
+# CONFIG-CONTRACT.md's rule is that an env var a component ENFORCES is a
+# setting; core was the exception only because nobody had wired an owner tool,
+# not for any architectural reason.
+#
+# Values live in their own store document (kind `core-settings`, id `main`) —
+# config never writes it, core does — and readers fall back to the historical
+# env spelling so an existing deployment is unchanged. The cache is
+# process-scoped and loaded once at boot: core passes CoreTools BY VALUE
+# through dispatch, so a field would be copied away (same reason
+# deniedApprovals above is module-level).
+
+const coreSettingsKind* = "core-settings"
+const coreSettingsId* = "main"
+
+var coreSettingsCache: JsonNode = nil
+var coreSettingsRev = 0
+
+proc loadCoreSettings*(ct: CoreTools) =
+  ## Read the persisted values once, at boot. Best effort: an absent store or
+  ## an unreachable one leaves the env fallbacks in force, which is exactly how
+  ## a component behaves when its owner record is missing.
+  try:
+    let (value, rev) = ct.storeGetItem(coreSettingsKind, coreSettingsId)
+    coreSettingsCache = if value == nil or value.kind != JObject: newJObject()
+                        else: value.copy()
+    coreSettingsRev = rev
+  except CatchableError:
+    coreSettingsCache = nil     # unknown: keep asking env
+
+proc coreSettingInt*(name, envName: string, dflt: int): int =
+  ## One integer setting. The stored value wins; the env spelling is the
+  ## migration fallback; the default is last. A value that is present but
+  ## unparseable falls through rather than inventing zero.
+  if coreSettingsCache != nil and coreSettingsCache{name} != nil and
+      coreSettingsCache{name}.kind == JInt:
+    return coreSettingsCache{name}.getInt(dflt)
+  let raw = getEnv(envName, "").strip()
+  if raw.len > 0:
+    try: return parseInt(raw)
+    except ValueError: discard
+  dflt
+
+proc coreSettingBool*(name, envName: string, dflt: bool): bool =
+  if coreSettingsCache != nil and coreSettingsCache{name} != nil and
+      coreSettingsCache{name}.kind == JBool:
+    return coreSettingsCache{name}.getBool(dflt)
+  let raw = getEnv(envName, "").strip().toLowerAscii()
+  if raw in ["1", "true", "yes", "on"]: return true
+  if raw in ["0", "false", "no", "off"]: return false
+  dflt
+
+let coreConfigDeclaration* = %*{
+  "domain": "core", "version": 1, "owner": "core", "ownerTool": "core_config",
+  "title": "Core turn and context limits",
+  "description": "Knobs core itself enforces: how much of the context window " &
+    "images may occupy, how many times an empty completion is re-asked, and " &
+    "whether re-obtainable tool results may be elided. Values take effect on " &
+    "the next turn; no restart needed.",
+  "kind": coreSettingsKind, "id": coreSettingsId,
+  "scope": "instance", "application": "next turn",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "attachBudget": {"type": "integer", "minimum": 1000, "default": 5000000,
+        "x-config": {
+          "title": "Image budget per request (estimated tokens)",
+          "description": "Ceiling on image parts in one provider request. Newest images win; older ones become a text marker naming the file. Raise it to carry more concurrent screenshots, lower it to protect the window"}},
+      "emptyReplyRetries": {"type": "integer", "minimum": 0, "maximum": 10,
+        "default": 2, "x-config": {
+          "title": "Re-asks after an empty completion",
+          "description": "An empty completion (no content, no tool calls) is not an answer; it is re-asked this many times before the turn fails. 0 fails immediately"}},
+      "stubDerivable": {"type": "boolean", "default": true, "x-config": {
+        "title": "Elide re-obtainable tool results",
+        "description": "Allow the context manager to stub tool results whose producing tool declares them re-obtainable (x-harness.derivable). Tier 1 (results a later write superseded) is unaffected"}}},
+    "additionalProperties": false}}
+
+proc coreConfigOp*(ct: CoreTools, args: JsonNode): JsonNode =
+  ## The owner protocol `config` calls: get / patch / reset, compare-and-set on
+  ## the store revision so a stale edit is a visible conflict rather than a
+  ## lost decision. Core is the ONLY writer of this document.
+  let op = args{"op"}.getStr("")
+  case op
+  of "get":
+    var values = newJObject()
+    if coreSettingsCache != nil:
+      for key in ["attachBudget", "emptyReplyRetries", "stubDerivable"]:
+        if coreSettingsCache{key} != nil: values[key] = coreSettingsCache[key]
+    return %*{"ok": true, "values": values, "rev": coreSettingsRev}
+  of "patch":
+    let patch = args{"patch"}
+    if patch == nil or patch.kind != JObject:
+      return %*{"ok": false, "error": "patch must be an object"}
+    for key in patch.keys:
+      if key notin ["attachBudget", "emptyReplyRetries", "stubDerivable"]:
+        return %*{"ok": false, "error": "unknown core setting " & key}
+    var next = if coreSettingsCache == nil: newJObject() else: coreSettingsCache.copy()
+    for key, v in patch:
+      case key
+      of "attachBudget", "emptyReplyRetries":
+        if v.kind != JInt: return %*{"ok": false, "error": key & " must be an integer"}
+        if key == "attachBudget" and v.getInt(0) < 1000:
+          return %*{"ok": false, "error": "attachBudget must be at least 1000"}
+        if key == "emptyReplyRetries" and
+            (v.getInt(0) < 0 or v.getInt(0) > 10):
+          return %*{"ok": false, "error": "emptyReplyRetries must be 0..10"}
+      of "stubDerivable":
+        if v.kind != JBool: return %*{"ok": false, "error": key & " must be a boolean"}
+      else: discard
+      next[key] = v
+    # A caller-supplied expectRev is authoritative: it is the human's/UI's view
+    # of the revision, and honouring our own cached one instead would turn a
+    # stale edit into a silent overwrite — the lost-update shape the revision
+    # exists to prevent.
+    var expectRev = if coreSettingsRev == 0 and coreSettingsCache == nil: -1
+                    else: coreSettingsRev
+    if args{"expectRev"} != nil and args{"expectRev"}.kind == JInt:
+      expectRev = args{"expectRev"}.getInt(expectRev)
+    let r = dispatchSubjectCall(ct, "svc.store.call", "put",
+      %*{"kind": coreSettingsKind, "id": coreSettingsId, "value": next,
+         "expectRev": expectRev}, 8000)
+    if not r{"ok"}.getBool(false):
+      if r{"code"}.getStr("") == "rev-conflict":
+        return %*{"ok": false, "code": "rev-conflict",
+                  "error": "core settings changed since rev " & $coreSettingsRev &
+                           "; reload and re-apply"}
+      return %*{"ok": false, "error": r{"error"}.getStr("store put failed")}
+    coreSettingsCache = next
+    coreSettingsRev = r{"rev"}.getInt(coreSettingsRev + 1)
+    return %*{"ok": true, "values": next, "rev": coreSettingsRev}
+  of "reset":
+    let r = dispatchSubjectCall(ct, "svc.store.call", "put",
+      %*{"kind": coreSettingsKind, "id": coreSettingsId, "value": newJObject(),
+         "expectRev": coreSettingsRev}, 8000)
+    if not r{"ok"}.getBool(false):
+      return %*{"ok": false, "error": r{"error"}.getStr("store put failed")}
+    coreSettingsCache = newJObject()
+    coreSettingsRev = r{"rev"}.getInt(coreSettingsRev + 1)
+    return %*{"ok": true, "values": newJObject(), "rev": coreSettingsRev}
+  else:
+    return %*{"ok": false, "error": "core_config op must be get, patch or reset"}
 
 type StoreRevisionConflictError* = object of IOError
   ## The store refused a conditional write; distinguish it from an outage.
@@ -380,6 +585,210 @@ proc storeDel*(ct: CoreTools, kind, id: string, timeoutMs = 5000) =
   ## Delete a document; idempotent.
   discard dispatchSubjectCall(ct, "svc.store.call", "del",
                               %*{"kind": kind, "id": id}, timeoutMs)
+
+# --- tool dispatch intent (issue #143) -------------------------------------
+#
+# Core persists the assistant message that DECLARES tool_calls before
+# dispatching, and each result after it completes. Between those two writes
+# nothing said a call was ever issued, so a runner killed inside the dispatch
+# window left the stored transcript unable to distinguish "dispatched, effect
+# landed, result lost" from "never dispatched". These records close exactly
+# that window and nothing else: they are written before the publish and swept
+# once a projection carrying the results has loaded.
+#
+# Best-effort on purpose. A store that refuses the write must not fail a turn:
+# the record improves the honest wording of a post-crash report, and losing it
+# degrades to today's vaguer (still honest) message.
+
+proc toolIntentId*(convId, turnId, callId: string): string =
+  convId & ":" & turnId & ":" & callId
+
+proc argsDigest*(args: JsonNode): string =
+  ## A short, stable fingerprint of the arguments a call was issued with:
+  ## enough to tell two calls apart in a `toolintent` record, never a
+  ## re-executable copy of them. Canonical JSON sorts object keys, so the digest
+  ## does not move when a caller reorders them.
+  if args == nil: return ""
+  var h = 0
+  for ch in canonicalJson(args):
+    h = (h * 31 + ord(ch)) and 0x7FFFFFFF
+  $h
+
+proc replayDeclaration*(ct: CoreTools, tool: string): string =
+  ## How this tool behaves if the same call is issued twice after a crash.
+  ## `x-harness.replay: "safe"` is the only declaration that means anything;
+  ## anything else — absent, an unknown value, an unregistered tool — is
+  ## `never`, because guessing "safe" is how a lost `plugin_install` becomes a
+  ## second install. Read from the LIVE schema at dispatch time, so a rebuilt
+  ## component cannot run under its previous declaration.
+  let schema = ct.cat.toolSchema(tool)
+  if schema != nil and schema{"x-harness"}{"replay"}.getStr("") == "safe":
+    return "safe"
+  "never"
+
+type ToolIntent* = tuple[turnId, callId, tool, component, argsDigest,
+                         replay: string]
+
+proc recordToolIntents*(ct: CoreTools, entries: openArray[ToolIntent]) =
+  ## Persist the intent to dispatch, BEFORE the calls are published. An
+  ## unconditional upsert (`expectRev = 0`), so a call id re-issued by a
+  ## resumed turn rewrites its own record instead of conflicting with it.
+  if ct.nested == nil or ct.nested.session.len == 0: return
+  for e in entries:
+    try:
+      discard ct.storePutRev(toolIntentKind,
+        toolIntentId(ct.nested.session, e.turnId, e.callId),
+        %*{"conversationId": ct.nested.session, "turnId": e.turnId,
+           "callId": e.callId, "tool": e.tool, "component": e.component,
+           "argsDigest": e.argsDigest, "replay": e.replay,
+           "startedAt": epochTime()}, expectRev = 0, timeoutMs = 2000)
+    except CatchableError:
+      discard
+
+proc loadToolIntents*(ct: CoreTools, convId: string): JsonNode =
+  ## The records still present at load time, keyed by call id, in the shape
+  ## `healToolPairing` consumes: `{callId: {tool, replay, component}}`. An
+  ## unreachable store answers an empty object, so the repair falls back to its
+  ## evidence-free wording — the same thing a harness without this record says.
+  result = newJObject()
+  try:
+    for item in ct.storeListAll(toolIntentKind, convId & ":"):
+      let v = item{"value"}
+      if v == nil or v.kind != JObject: continue
+      let callId = v{"callId"}.getStr("")
+      if callId.len == 0: continue
+      result[callId] = %*{"tool": v{"tool"}.getStr(""),
+                          "replay": v{"replay"}.getStr(""),
+                          "component": v{"component"}.getStr("")}
+  except CatchableError:
+    result = newJObject()
+
+const toolReceiptKind* = "toolreceipt"
+  ## One doc per SETTLED tool call that the host actually observed (issue #151):
+  ## id = `<convId>:<turnId>:<callId>`, so it sorts beside its intent record and
+  ## the conversation's own sweep reclaims it.
+  ##
+  ## Unlike `toolintent` (a WINDOW marker, deleted once the result commits), a
+  ## receipt is KEPT: it is the durable answer to "did this child really run
+  ## that command / write that file?", and the evidence a completion claim is
+  ## adjudicated against. It holds only what the adjudicator needs — the tool,
+  ## its normalized path-shaped argument, the command's leading token and the
+  ## outcome — never the raw arguments: a receipt is evidence for a REVIEWER,
+  ## not a second transcript.
+  ##
+  ## Scope: write-effect and command tools only. A `read` receipt would let a
+  ## child "corroborate" a read it never did, and nothing reads one.
+
+proc toolReceiptId*(convId, turnId, callId: string): string =
+  convId & ":" & turnId & ":" & callId
+
+proc receiptCandidate*(tool: string, args: JsonNode, ok: bool):
+    tuple[kind, path, command: string] =
+  ## What (if anything) to record about this call. Deliberately narrow and
+  ## DATA-driven — a per-tool `case` in core would put component knowledge
+  ## where the architecture forbids it, so this reads the two schema
+  ## declarations that already exist (`x-harness.effect`, `x-harness.workspace`)
+  ## and derives the rest from the tool's arguments.
+  result.kind = ""
+  if args == nil or args.kind != JObject: return
+  # A command receipt: the command's leading token, which is what a claim names.
+  let cmd = args{"command"}.getStr("")
+  if cmd.len > 0:
+    result.kind = "command"
+    let toks = cmd.strip().splitWhitespace()
+    if toks.len > 0: result.command = toks[0]
+    return
+  # A write receipt: the first path-shaped argument. `x-harness.workspace`
+  # names those fields; without it nothing path-shaped is inferred, because a
+  # guessed path is worse than no receipt.
+  for field in ["path", "file", "target"]:
+    let v = args{field}.getStr("")
+    if v.len > 0:
+      result.kind = "write"
+      result.path = v
+      return
+  let paths = args{"paths"}
+  if paths != nil and paths.kind == JArray and paths.len > 0:
+    result.kind = "write"
+    result.path = paths[0].getStr("")
+
+proc recordToolReceipt*(ct: CoreTools, turnId, callId, tool: string,
+                        args: JsonNode, ok: bool, effect, replay: string,
+                        error: string) =
+  ## Persist what the host OBSERVED about a settled call (issue #151).
+  ##
+  ## Best-effort by construction, exactly like the intent record: evidence is a
+  ## convenience for the adjudicator, and a store refusal must never fail a
+  ## working turn. Absence then reads as "cannot be checked" — never as
+  ## "contradicted" — which is the honest answer.
+  ##
+  ## Only a WRITE-effect or command tool produces one, and only path-shaped
+  ## arguments are kept.
+  if ct.nested == nil or ct.nested.session.len == 0: return
+  let cand = receiptCandidate(tool, args, ok)
+  if cand.kind.len == 0: return
+  try:
+    var doc = %*{"kind": cand.kind, "tool": tool, "ok": ok,
+                 "callId": callId, "turnId": turnId,
+                 "effect": effect, "replay": replay, "at": epochTime()}
+    if cand.path.len > 0: doc["path"] = %cand.path
+    if cand.command.len > 0: doc["command"] = %cand.command
+    if cand.kind == "command": doc["failedCmd"] = %(not ok)
+    if error.len > 0: doc["error"] = %error
+    discard ct.storePutRev(toolReceiptKind,
+      toolReceiptId(ct.nested.session, turnId, callId), doc,
+      expectRev = 0, timeoutMs = 2000)
+  except CatchableError:
+    discard
+
+proc loadToolReceipts*(ct: CoreTools, convId: string,
+                       limit = 400): seq[JsonNode] =
+  ## Every receipt the host kept for this conversation, oldest first. An
+  ## unreachable store answers empty, so the adjudicator reports
+  ## "cannot be checked" rather than accusing anyone.
+  result = @[]
+  if convId.len == 0: return
+  try:
+    for item in ct.storeListAll(toolReceiptKind, convId & ":"):
+      let v = item{"value"}
+      if v != nil and v.kind == JObject: result.add v
+  except CatchableError:
+    discard
+  if result.len > limit:
+    result = result[result.len - limit .. ^1]
+
+proc settleToolIntent*(ct: CoreTools, convId, turnId, callId: string) =
+  ## Delete one record once its result has been committed: from that moment the
+  ## transcript is the record, and a leftover entry would make the next load
+  ## report a loss that never happened. This is the LIVE half of the sweep
+  ## (clearToolIntentIds is the load half); together they keep the kind bounded
+  ## to calls genuinely in flight or genuinely lost.
+  if convId.len == 0 or callId.len == 0: return
+  try:
+    ct.storeDel(toolIntentKind, toolIntentId(convId, turnId, callId),
+                timeoutMs = 2000)
+  except CatchableError:
+    discard
+
+proc clearToolIntentIds*(ct: CoreTools, convId: string,
+                         callIds: openArray[string]) =
+  ## Delete the named calls' records. Called once a projection has loaded and a
+  ## record's fate is settled — its result is in the projection, or the repair
+  ## reported it and the model has been told. Records for calls this load
+  ## cannot see are left alone: they may belong to a live turn whose result is
+  ## what gets lost next. Best-effort, like the write.
+  if callIds.len == 0: return
+  try:
+    var wanted = initHashSet[string]()
+    for c in callIds: wanted.incl c
+    for item in ct.storeListAll(toolIntentKind, convId & ":"):
+      let v = item{"value"}
+      let callId = if v == nil or v.kind != JObject: "" else: v{"callId"}.getStr("")
+      if callId.len == 0 or callId notin wanted: continue
+      try: ct.storeDel(toolIntentKind, item{"id"}.getStr(""))
+      except CatchableError: discard
+  except CatchableError:
+    discard
 
 proc contextStatus*(ct: CoreTools, sessionId: string): JsonNode =
   ## Read-only context health for one conversation: the numbers an operator (or
@@ -467,6 +876,15 @@ proc contextStatus*(ct: CoreTools, sessionId: string): JsonNode =
       if repaired != nil and repaired.kind == JObject: repaired else: newJNull()
   except CatchableError as e:
     doc["toolPairRepairError"] = %e.msg
+  # Surviving dispatch records (kind toolintent, issue #143): calls that were
+  # issued and whose fate this conversation has not settled yet. They are the
+  # evidence behind the wording of a synthesized result, and reading them here
+  # is what lets an operator see the same thing the model was told.
+  try:
+    let intents = ct.loadToolIntents(sessionId)
+    doc["dispatchIntents"] = intents
+  except CatchableError as e:
+    doc["dispatchIntentsError"] = %e.msg
   # Omission notices are synthetic projection nodes, NOT canonical messages.
   # Report durable loss attribution instead of scanning the entire transcript
   # (which cannot find the runner's notices). This is not their rendered text.
@@ -638,6 +1056,10 @@ proc handleCoreTool*(ct: CoreTools, tool: string, args: JsonNode): JsonNode =
     if not ct.approval.ask(tool, args):
       return %*{"error": "approval denied for " & tool}
   case tool
+  of "core_config":
+    ## Core's own declared configuration domain (see coreConfigOp). Hidden
+    ## infrastructure: `config` is its only caller.
+    return coreConfigOp(ct, args)
   of "activity_list":
     ## Latest durable completion per conversation, not a time-ordered log.
     let limit = args{"limit"}.getInt(100)
@@ -883,10 +1305,21 @@ proc handleCoreTool*(ct: CoreTools, tool: string, args: JsonNode): JsonNode =
           inc deleted
         except CatchableError:
           discard
-      # Per-conversation file-tool state (edit undo records + seen digests)
-      # is scoped by session id, so it goes with the conversation that owns
-      # it instead of lingering in the store forever.
-      for kind in ["edit-undo", "edit-seen", "diagnostic"]:
+      # Per-conversation component state lives in one document per
+      # (conversation, thing), addressed under the session id, so it goes with
+      # the conversation that owns it instead of lingering in the store
+      # forever: edit's undo records and seen digests, the async LSP verdicts,
+      # and the skills load ledger (which stops a repeat skill_load from
+      # re-delivering a body the conversation already holds).
+      # `toolintent` belongs here too: its records are addressed under the
+      # conversation id, and a leaked one would make this conversation's id
+      # report a dispatch that belongs to history nobody can read any more.
+      # `toolreceipt` (the host's settled-call receipts, ids
+      # `<convId>:<turnId>:<callId>`) is the one kind of these that outlives
+      # its call by design, so the conversation's own sweep is what reclaims
+      # it — leave it out and a delete strands evidence forever.
+      for kind in ["edit-undo", "edit-seen", "diagnostic", "skill-load",
+                   toolIntentKind, toolReceiptKind]:
         for item in ct.storeListAll(kind, sessionId & ":"):
           try:
             discard ct.dispatchToolCall("del",
@@ -1207,6 +1640,22 @@ proc handleCoreTool*(ct: CoreTools, tool: string, args: JsonNode): JsonNode =
                 "promptTokens", "cachePrompt", "cacheRead", "cacheHitRate"]:
         if header.value{f} != nil:
           info[f] = header.value{f}
+      # Cumulative spend (issue #82): a READ path for cli/the UI/the TUI, so a
+      # client does not have to accumulate status frames to learn what a
+      # conversation has cost. `usd` is null when ANY response was unpriced —
+      # the total is then unknown, and a number would be a claim the harness
+      # cannot make.
+      if header.value{"costMicroUsd"} != nil:
+        let micros = header.value{"costMicroUsd"}.getInt(0)
+        let unpriced = header.value{"costUnpriced"}.getBool(false)
+        info["cost"] = %*{"unpriced": unpriced,
+                          "microUsd": (if unpriced: newJNull() else: %micros),
+                          "usd": (if unpriced: newJNull()
+                                  else: %usd(micros))}
+        if unpriced:
+          info["cost"]["reason"] = %("at least one response in this " &
+            "conversation used a model with no catalog price, so the total " &
+            "is unknown")
       # subagent lineage (the agent component records kind sessionmeta)
       let meta = ct.storeGetItem("sessionmeta", sessionId)
       if meta.value != nil and meta.value{"parent"} != nil:
@@ -1270,6 +1719,15 @@ proc handleCoreTool*(ct: CoreTools, tool: string, args: JsonNode): JsonNode =
         for r in claimRootsFor(wsPath, iso, grants): writable.add(%r)
         ws["writable"] = writable
         info["workspace"] = ws
+      elif wsPath.len > 0:
+        # The stored workspace directory is GONE (a removed or closed worktree,
+        # a deleted tree). Report that plainly instead of falling through to the
+        # harness-root default, which would read as if the conversation were
+        # happily working at the root. The next session call settles the
+        # fallback (recordLostWorkspace); until then this is the only honest
+        # answer, and a client can show the human what happened.
+        info["workspace"] = %*{"root": wsPath, "missing": true,
+                               "fallback": ct.root}
       # children are counted from the CHILDREN's records, not the caller's
       # own (a root parent has no sessionmeta of its own but still has
       # children) — a count, not the roster (agent_list is the roster tool)
@@ -1704,8 +2162,171 @@ proc pumpBusyCall*(ct: CoreTools) =
                 "outcome from the task record rather than assuming it"
       }).encode())
       continue
+    # Live conversation controls (docs/research/CONTROL-MIDTURN.md) are
+    # served here too, and for the same reason `stop` is: they need no live
+    # turn context. Each is read by a turn only when it STARTS (model,
+    # thinking, provider go into the request; approvals are consulted per
+    # dispatch; limits are snapshotted; a granted root feeds the workspace set
+    # the fence recomputes per dispatch), so applying one mid-turn is honest —
+    # it takes effect from the next turn on, never inside the running one.
+    # The eligibility test lives with the rules (the hook returns nil for
+    # anything that is not purely a live control, including `cwd`,
+    # `isolation`, `sandbox`, `compact`, `export`, `invoke` and real turns).
+    if ct.liveControls != nil:
+      var applied: JsonNode = nil
+      try:
+        applied = ct.liveControls(env.args)
+      except CatchableError as e:
+        ct.nc.publish(reply, errorEnvelope(env.id, "boom",
+          "cannot apply the control mid-turn: " & e.msg).encode())
+        continue
+      if applied != nil:
+        if applied{"error"} != nil:
+          ct.nc.publish(reply, errorEnvelope(env.id,
+            applied{"code"}.getStr("control"),
+            applied{"error"}.getStr("control refused")).encode())
+        else:
+          ct.nc.publish(reply, resultEnvelope(env.id, applied).encode())
+        continue
     ct.nc.publish(reply, errorEnvelope(env.id, "busy",
       "the conversation is mid-turn — retry when the turn finishes").encode())
+
+const componentDeparturePollMs = 500
+  ## How often a blocked dispatch asks the catalog whether the component it is
+  ## waiting on still has a live replica (issue #116). 500 ms keeps the
+  ## acceptance target (~2 s to notice a reap) with a negligible cost: the
+  ## probe is a `kill(pid, 0)` per replica, only while a call is in flight.
+
+type
+  ProgressWatch* = ref object
+    ## No-progress detection for one turn (issue #135).
+    ##
+    ## A model that keeps re-issuing the same call with the same arguments and
+    ## getting the same result is looping: it burns the whole round budget (1000
+    ## by default) and reports `budget-exhausted`, honest about spend and
+    ## dishonest about cause. A ring of fingerprints detects it so the turn can
+    ## end `stuck` instead.
+    ##
+    ## A fingerprint is (tool, canonicalized args, result digest). Tool+args
+    ## alone is NOT sufficient and would be dangerous: re-reading a file that
+    ## changed between calls, polling a build whose output differs, or two
+    ## agent children returning different replies are all identical at the call
+    ## level and completely healthy. Requiring the RESULT to repeat as well is
+    ## what makes this safe to act on — a call whose answer keeps changing is
+    ## progress, however repetitive the request looks.
+    prints*: seq[string]   ## ring of recent fingerprints, oldest first
+    run*: int              ## consecutive identical fingerprints, most recent
+    last*: string          ## the most recent fingerprint
+    steered*: bool         ## the single steer has been spent
+    limit*: int            ## identical-run threshold (NIF_STUCK_REPEATS)
+
+const stuckRingSize = 32
+  ## Fingerprints kept. Only the CURRENT consecutive run decides anything, so
+  ## this is a memory bound, not a threshold.
+
+proc stuckRepeats*(): int =
+  ## Identical-run threshold. 0 disables detection. Default 4: three repeats
+  ## of an identical call-and-result is still plausibly a retry, the fourth is
+  ## a loop. Configurable because a deliberate poll loop is a legitimate shape.
+  try:
+    result = max(parseInt(getEnv("NIF_STUCK_REPEATS", "4")), 0)
+  except CatchableError:
+    result = 4
+
+proc canonicalArgs*(args: JsonNode): string =
+  ## Stable text for an argument object. std/json preserves insertion order, so
+  ## two calls built the same way serialize identically. A differing key order
+  ## would only make detection MISS a loop (a false negative), never end
+  ## healthy work (a false positive) — the safe direction.
+  if args == nil: return ""
+  $args
+
+proc noteProgress*(watch: ProgressWatch, tool: string, args: JsonNode,
+                   resultDigest: string) =
+  ## Feed one completed dispatch into the detector.
+  ##
+  ## Deaths are deliberately NOT repetitions (issue #135 acceptance 5): a call
+  ## that died with `[component-exited]` or a transport failure means the turn
+  ## is being interrupted, not that it is going nowhere. `resultDigest` is ""
+  ## for those and the run resets.
+  if watch == nil or watch.limit <= 0: return
+  if resultDigest.len == 0:
+    watch.run = 0
+    watch.last = ""
+    return
+  let fp = tool & "|" & canonicalArgs(args) & "|" & resultDigest
+  if fp == watch.last:
+    inc watch.run
+  else:
+    watch.run = 1
+    watch.last = fp
+  watch.prints.add(fp)
+  if watch.prints.len > stuckRingSize:
+    watch.prints.delete(0)
+
+proc newProgressWatch*(): ProgressWatch =
+  ProgressWatch(prints: @[], run: 0, last: "", limit: stuckRepeats())
+
+proc livePids*(ct: CoreTools, comp: string): seq[int] =
+  ## The pids of `comp` the kernel still reports alive, read from the CURRENT
+  ## registration. Empty when the component is unknown or entirely gone.
+  if comp.len == 0 or ct.cat == nil: return
+  if not ct.cat.components.hasKey(comp): return
+  let reg = ct.cat.components[comp]
+  var candidates = reg.pids
+  if reg.pid > 0 and candidates.find(reg.pid) < 0: candidates.add(reg.pid)
+  for pid in candidates:
+    if pidAlive(pid): result.add(pid)
+
+proc dispatchLost*(ct: CoreTools, comp: string,
+                   sentTo: seq[int]): bool =
+  ## Did the in-flight call to `comp` lose every process it could have reached?
+  ##
+  ## `sentTo` is the live pid set captured at dispatch. The call is lost when
+  ## the CURRENT live set shares no pid with it: either the group died, or it
+  ## died and was RESTARTED — and a restarted process is a different process
+  ## that never received this request, so "a replica is alive again" is not
+  ## recovery. Comparing sets (rather than "is anything alive?") is what makes
+  ## the answer honest under a supervisor restart, and it stays safe for a
+  ## multi-replica group: a surviving replica that could have taken the call
+  ## keeps the caller waiting (issue #116 acceptance 4).
+  ##
+  ## An empty `sentTo` means the registration named no pid at dispatch, so
+  ## there is nothing to compare and the caller is left to its own timeout.
+  if sentTo.len == 0: return false
+  let now = ct.livePids(comp)
+  for pid in now:
+    if sentTo.find(pid) >= 0: return false
+  return true
+
+proc turnProvenance*(ct: CoreTools): JsonNode =
+  ## The live turn's resolved model/provider/reasoning, for a child process
+  ## environment (issue #101). Empty object when nothing is resolved — a
+  ## genuinely-unset value must never become an empty or stale variable.
+  ## One definition for both dispatch paths so the serial and parallel
+  ## results cannot drift.
+  result = newJObject()
+  if ct.activeTurn == nil: return
+  if ct.activeTurn.model.len > 0: result["model"] = %ct.activeTurn.model
+  if ct.activeTurn.provider.len > 0: result["provider"] = %ct.activeTurn.provider
+  if ct.activeTurn.thinkingEffort.len > 0:
+    result["reasoning"] = %ct.activeTurn.thinkingEffort
+
+proc departureCheck(ct: CoreTools, tool, subject: string,
+                    sentTo: seq[int]): string =
+  ## The structured error for a call whose component just died, or "" while it
+  ## is reachable. Prefers the tool's own component (toolIndex) and falls back
+  ## to the subject so an explicit `svc.<comp>.call` is covered too.
+  if ct.cat == nil: return ""
+  var comp = ct.cat.toolIndex.getOrDefault(tool)
+  if comp.len == 0 and subject.startsWith("svc.") and subject.endsWith(".call"):
+    comp = subject["svc.".len ..< subject.len - ".call".len]
+  # Core is the caller here: a "dead core" check would be core probing itself.
+  if comp.len == 0 or comp == "core": return ""
+  if not ct.dispatchLost(comp, sentTo): return ""
+  return "[component-exited] " & comp & " died while '" & tool &
+    "' was in flight — the call was lost with it. The conversation is intact: " &
+    "once " & comp & " re-registers, retry the call."
 
 proc streamPollMs*(ct: CoreTools): int64 =
   ## Reply-wait timeout for a dispatch. The live token pump (pumpTokenStream)
@@ -2065,6 +2686,23 @@ proc dispatchSubjectCall*(ct: CoreTools, subject: string, tool: string,
       " (" & $data.len & " bytes; bus max_payload " &
       $natsConnection_GetMaxPayload(ct.nc.conn) & " bytes)")
   let deadline = epochTime() + timeoutMs.float / 1000.0
+  # Liveness of the CALLEE, checked on a coarse cadence inside this loop
+  # (issue #116): a component that dies mid-call can never answer, so waiting
+  # out the tool's own cap (up to 15 minutes for delegated tools) reports a
+  # lie — "timed out" for work that stopped instantly. Only a real reap is a
+  # signal; a merely slow but registered component keeps its full cap, and a
+  # multi-replica group with a survivor is never failed.
+  var departAt = epochTime() + componentDeparturePollMs.float / 1000.0
+  # The processes this request could have reached, captured NOW (before any
+  # death) so the probe can tell "the same group is still there" from "a
+  # restarted process that never saw this request".
+  var sentTo: seq[int]
+  block:
+    var comp = ct.cat.toolIndex.getOrDefault(tool)
+    if comp.len == 0 and subject.startsWith("svc.") and
+        subject.endsWith(".call"):
+      comp = subject["svc.".len ..< subject.len - ".call".len]
+    if comp.len > 0 and comp != "core": sentTo = ct.livePids(comp)
   while epochTime() < deadline:
     var msg: ptr natsMsg
     let ns = natsSubscription_NextMsg(addr msg, sub, streamPollMs(ct))
@@ -2087,6 +2725,15 @@ proc dispatchSubjectCall*(ct: CoreTools, subject: string, tool: string,
     ct.cat.pump()
     if ct.sup != nil:
       ct.sup.pump(ct.cat)
+    if epochTime() >= departAt:
+      departAt = epochTime() + componentDeparturePollMs.float / 1000.0
+      # Probe AFTER the supervisor pumped: a death reaped just now is visible
+      # here in the same tick, so the caller learns within ~2 polls of the reap.
+      let gone = departureCheck(ct, tool, subject, sentTo)
+      if gone.len > 0:
+        publishToolCancel(ct, subject, tool,
+          if ct.activeTurn != nil: ct.activeTurn.session else: "")
+        raise newException(ComponentExitedError, gone)
     pumpTokenStream(ct)
     pumpSteer(ct)
     pumpBusyCall(ct)
@@ -2263,6 +2910,20 @@ proc sandboxPolicyFor*(ct: CoreTools): JsonNode =
     # reports the default it is running under rather than nothing.
     let loaded = ct.loadSandboxPolicy(session, ct.nested.workspace)
     doc = encodeSandboxPolicy(loaded.policy)
+    # The conversation's OWN workspace is always inside its own policy
+    # (`ensureWorkspace`), resolved HERE against the runner's authoritative
+    # cwd. Without it a conversation whose workspace MOVED (a worktree move, a
+    # repin) would have every filesystem tool refuse the single tree it works
+    # in — a sandbox refusing its own home. It cannot widen beyond the tree
+    # relative paths already resolve from, and it leaves enablement and deny
+    # rules untouched. Deliberately NOT folded into loadSandboxPolicy: the
+    # inheritance path passes the CHILD's workspace to that loader, and a
+    # loader that widened would make `sandbox_inherit`'s containment check
+    # vacuous.
+    if loaded.policy.enabled:
+      var effective = loaded.policy
+      effective.ensureWorkspace(ct.nested.workspace)
+      doc = encodeSandboxPolicy(effective)
     doc["rev"] = %loaded.rev
     doc["persisted"] = %loaded.persisted
     # Stamped HERE, not left for a consumer to infer. A component that had to
@@ -2270,6 +2931,12 @@ proc sandboxPolicyFor*(ct: CoreTools): JsonNode =
     # optimistically, and "configured" would silently become "sandboxed" in some
     # component's own wording. False until a stage that confines something.
     doc["enforced"] = %false
+    # WHICH halves actually act on the policy. `enforced` answers the
+    # whole-conversation question (still no); this answers "is a confined read
+    # actually confined", which since issue #91 item 3 is yes for the file
+    # tools and the policy-driven shell guard. A reader that saw only
+    # `enforced: false` would conclude reads are unconfined and stop there.
+    doc["seams"] = %*{"filesystem": "enforced", "shell": "enforced"}
   except CatchableError:
     # Unreadable policy must not read as "no policy": a component that sees nil
     # would take its unrestricted path. An explicit unreadable marker lets an
@@ -2642,6 +3309,37 @@ proc opaqueClaimRoot*(args, wsPolicy: JsonNode, roots: openArray[string],
           if isolation == "worktree": return ""
   primary
 
+# --- approval-denial memo (per turn, per conversation) ----------------------
+# A denied approval is a DECISION, not a transient error: re-asking inside the
+# same turn cannot produce a different answer, so the gate refuses immediately
+# from this memo instead of making the model wait out another full approval
+# timeout.
+#
+# Measured failure this fixes: four audit subagents called `bash`, the first
+# prompt went unanswered for its full 300 s and was denied, and the model
+# retried — each retry burning another timeout until the tool-call budget ended
+# the turn with no work done. A denial still does NOT end the turn (two shipped
+# contracts require that a denial is just a tool result), but a repeat now costs
+# milliseconds.
+#
+# Module-level on purpose, NOT a CoreTools field: CoreTools is passed BY VALUE
+# through dispatchToolCall/runTurn and some paths construct it with nil streams
+# (transcriptFor), so a ref field either gets copied away or dereferenced while
+# nil. Process-scoped state keyed by the conversation is the honest shape here —
+# one runner process serves exactly one conversation.
+var deniedApprovals: HashSet[string]
+
+proc approvalDeniedThisTurn*(session, tool: string): bool =
+  deniedApprovals.contains(session & "\x00" & tool)
+
+proc noteApprovalDenial*(session, tool: string) =
+  deniedApprovals.incl(session & "\x00" & tool)
+
+proc clearApprovalDenials*() =
+  ## Called at every turn start: a new turn asks again, because a human may have
+  ## changed their mind since the last one.
+  deniedApprovals.clear()
+
 proc writePathsFor*(schema, args: JsonNode, workspace: string,
                     harnessRoot: string = "",
                     roots: openArray[string] = [],
@@ -2835,7 +3533,7 @@ proc dispatchToolCall*(ct: CoreTools, tool: string, args: JsonNode,
   if tool in ["spawn", "catalog", "kill", "remove", "status", "discover",
               "session_info", "activity_list", "prompt_preview", "context_status",
               "doctor", "ui", "admission_get", "sandbox_inherit",
-              "conversation_delete", "toolset", "profile"] and
+              "conversation_delete", "toolset", "profile", "core_config"] and
       not ct.runner:
     let r = ct.handleCoreTool(tool, args)
     if r{"error"} != nil:
@@ -2864,7 +3562,16 @@ proc dispatchToolCall*(ct: CoreTools, tool: string, args: JsonNode,
     raise newException(IOError, "tool '" & tool & "' deadline expired")
   # approval gate: x-harness.approval == "always" needs a human (or NIF_AUTO_APPROVE)
   if schema != nil and schema{"x-harness"}{"approval"}.getStr("") == "always":
+    # A denial already given this turn is final for this turn: refuse at once
+    # rather than making the same call wait out another full approval timeout.
+    # The message says "already denied in this turn" so a model (and a human
+    # reading the transcript) can tell a fresh refusal from a cached one.
+    let gateSession = if ct.nested != nil: ct.nested.session else: ""
+    if approvalDeniedThisTurn(gateSession, tool):
+      raise newException(ValueError, "approval denied for tool '" & tool &
+        "' (already denied in this turn — ask the human, or continue without it)")
     if ct.approval == nil or not ct.approval.ask(tool, callArgs):
+      noteApprovalDenial(gateSession, tool)
       raise newException(ValueError, "approval denied for tool '" & tool & "'")
     if hasDeadline and getMonoTime() >= deadline:
       raise newException(IOError,
@@ -2943,6 +3650,15 @@ proc dispatchToolCall*(ct: CoreTools, tool: string, args: JsonNode,
   if schema != nil and schema{"x-harness"}{"sessionId"}.getBool(false):
     callArgs["__session"] = %*{"session":
       (if ct.nested != nil: ct.nested.session else: "")}
+    # Provenance for the child process (issue #101): the RESOLVED model,
+    # provider and thinking effort of the live turn, so a command can report
+    # what drove it or call back into the harness without a model-authored id.
+    # Only session-dispatched calls get this (the same gate as the session id):
+    # a direct `cli` call is not inside a turn and must not inherit an ambient
+    # identity. Values are copied, not read later, because the turn's fields
+    # are cleared when it ends.
+    let prov = turnProvenance(ct)
+    if prov.len > 0: callArgs["__session"]["provenance"] = prov
 
   # Workspace-declaring tools (x-harness.workspace) also learn the
   # conversation's workspace *set*: the primary plus its git worktrees and
@@ -3102,6 +3818,8 @@ proc dispatchToolCalls*(ct: CoreTools,
     if schema != nil and schema{"x-harness"}{"sessionId"}.getBool(false):
       callArgs{"__session"} = %*{"session":
         (if ct.nested != nil: ct.nested.session else: "")}
+      let prov = turnProvenance(ct)
+      if prov.len > 0: callArgs["__session"]["provenance"] = prov
     injectWorkspaceContext(ct, schema, callArgs)
     injectSandboxContext(ct, schema, callArgs)
     let env = callEnvelope(call.tool, callArgs)
@@ -3134,6 +3852,13 @@ proc dispatchToolCalls*(ct: CoreTools,
   # Collect replies. Round-robin polling keeps core's service surface alive (a
   # component calling back into core mid-wave cannot deadlock) and streams LLM
   # tokens / steering while the wave is in flight.
+  var departAt = epochTime() + componentDeparturePollMs.float / 1000.0
+  # Per-call pid sets the wave could have reached, captured before collection
+  # starts (see dispatchLost for why a set and not a boolean).
+  var sentTo = newSeq[seq[int]](calls.len)
+  for i in 0 ..< calls.len:
+    let comp = ct.cat.toolIndex.getOrDefault(calls[i].tool)
+    if comp.len > 0 and comp != "core": sentTo[i] = ct.livePids(comp)
   while true:
     var allDone = true
     let now = epochTime()
@@ -3176,6 +3901,19 @@ proc dispatchToolCalls*(ct: CoreTools,
     ct.cat.pump()
     if ct.sup != nil:
       ct.sup.pump(ct.cat)
+    if epochTime() >= departAt:
+      departAt = epochTime() + componentDeparturePollMs.float / 1000.0
+      # Same liveness contract as the single-call path, per pending call: a
+      # wave fails only the calls whose own component died, so a surviving
+      # component's work still completes (issue #116 acceptance 4).
+      for i in 0 ..< calls.len:
+        if pending[i].done: continue
+        let comp = ct.cat.toolIndex.getOrDefault(pending[i].tool)
+        let gone = departureCheck(ct, pending[i].tool,
+                                  "svc." & comp & ".call", sentTo[i])
+        if gone.len > 0:
+          pending[i].done = true
+          pending[i].error = gone
     pumpTokenStream(ct)
     pumpSteer(ct)
     pumpBusyCall(ct)

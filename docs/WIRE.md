@@ -440,12 +440,21 @@ notice text. Positive failure counts also add top-level `compactFailures` and
 `compactReason`.
 
 `toolPairRepair` is null or the conversation's durable tool-pairing ledger
-`{appliedThrough,count,firstAt,at,repaired:[{action:"synthesized"|"dropped"|
-"lost",callId?,id?,toolCallId?,name?,assistant?,at}]}` (store kind
+`{appliedThrough,count,firstAt,at,repaired:[{action:"synthesized"|"dropped",
+callId?,id?,toolCallId?,name?,assistant?,at,dispatched?,replay?}]}` (store kind
 `toolpairrepair`, id = the conversation id). It records what a load-time repair
 had to do because stored history lost a record — see "Tool-call pairing
 (repaired projections)" below. `count` is the ledger length; `appliedThrough` is the highest
-canonical sequence the repair had verified when it was last written.
+canonical sequence the repair had verified when it was last written. A
+synthesized entry carries `dispatched:true` and that tool's `replay` value when
+a surviving `toolintent` record proved the call was issued.
+
+`dispatchIntents` is the conversation's surviving `toolintent` records keyed by
+call id — `{callId: {tool, replay, component}}` — for calls that were
+dispatched and whose fate this load has not settled (see "Tool dispatch records"
+below). It is the evidence behind a synthesized result's "was dispatched"
+wording; an empty object means none survived. A failed listing adds
+`dispatchIntentsError` instead and is not proof no record exists.
 
 `retainedSnapshots` lists compaction-input metadata
 `{id,trigger,createdAt,canonicalHigh,bytes}` without page contents. Inputs may
@@ -459,9 +468,11 @@ when a model calls it, its normal tool result enters append-only history.
 
 The opt-in heartbeat component publishes `session {sessionId, content,
 notice:{kind:"heartbeat",id}}`. The runner requires an enabled heartbeat
-record with the same session and prompt, checks `NIF_HEARTBEAT` and the rolling
-24-hour `NIF_HEARTBEAT_MAX_PER_DAY` admission limit, and records a unique
-`heartbeatmark` before inference. Store failures decline admission. A busy
+record with the same session and prompt, checks the `heartbeat` domain's
+`enabled` value and the rolling 24-hour `maxPerDay` admission limit (the
+historical `NIF_HEARTBEAT`/`NIF_HEARTBEAT_MAX_PER_DAY` spellings remain the
+migration fallback), and records a unique `heartbeatmark` before inference.
+Store failures decline admission. A busy
 runner refuses; scheduled turns never queue. Admitted messages carry the
 heartbeat notice marker in durable history, not in provider-visible metadata.
 Prefix effect: append-only history, unchanged system prompt and tool schemas.
@@ -525,21 +536,23 @@ Rules:
   final `result` frame with `done: true` (custom field). `ev.*` streams
   (LLM tokens) are chunked events on a dedicated subject instead.
 
-## Subjects
-
 ## Harness home trust
 
 Boot executes two kinds of checkout-owned code: `autostart` manifest
 components and persisted spawn records. A home that has never run (no
 `var/store.db`/`var/logs`), has no `var/home-trust` marker and is given no
-`NIF_TRUST` starts only the core-owned bootstrap set — `store`, `bash`,
-`builder`, `llm`, `systemprompt` — and logs each component it skipped. The set
-is a CORE constant, deliberately not the manifest's own `required` flag (a
-foreign manifest could set that). `NIF_TRUST=always` restores full autostart;
-`never` refuses; `ask` prompts only with a tty and refuses otherwise. This is
-not a subscription or envelope contract — nothing on the bus changes — and it
-is not a sandbox: it gates whether a checkout's code STARTS on first open.
+`NIF_TRUST` is untrusted. A non-interactive boot then starts only the
+core-owned bootstrap set — `store`, `bash`, `builder`, `llm`, `systemprompt` —
+and logs each component it skipped; an interactive boot asks first and records
+a yes in `var/home-trust`. A home that has already run is treated as trusted,
+so an upgrade cannot disable a working installation. The set is a CORE
+constant, deliberately not the manifest's own `required` flag (a foreign
+manifest could set that). `NIF_TRUST=always` restores full autostart; `never`
+refuses; `ask` follows the same interactive ask and refuses without a tty. This
+is not a subscription or envelope contract — nothing on the bus changes — and
+it is not a sandbox: it gates whether a checkout's code STARTS on first open.
 
+## Subjects
 
 Both shipped store engines request `reg.admit` before subscribing to
 `svc.store.call`, on initial connection and full re-attachment. Core atomically
@@ -701,6 +714,35 @@ commands with its own component or package name — the MCP bridge registers
 `/models`, `/search`) would collide with another installed package's
 command and the later registration is silently dropped, so keep the prefix
 root equal to the package name.
+
+**What this surface is for, and its one limitation.** It is the mechanism by
+which a plugin's commands appear in every UI with no client code — the reason
+`synthetic` needs no `niffler-tui` changes. Its invocation contract is a
+COMMAND LINE and a TEXT RESULT, so a command needing interaction (a
+selectable list, a form, a confirm step over rows) cannot be declared and has
+to be hosted by a client as a builtin. That asymmetry is safe in only one
+direction: a declared surface is republished on every `reg.publish` and so
+comes and goes with its component, while a builtin is compiled into the
+client and outlives what it calls. Three consequences are load-bearing:
+
+- **Do not declare a command a client hosts as a builtin of the SAME name.**
+  Built-ins win, so the declaration is invisible dead weight. `core` no longer
+  declares `/doctor`, `plugins` no longer declares `/plugins`, and `skills` no
+  longer declares `/skills` for exactly this reason.
+- **A near-miss spelling is NOT shadowed.** Only an identical name is. A
+  `/plugins` declaration next to a `/plugin` builtin produced two entries that
+  read as unrelated features in every client; renaming does not fix that,
+  removing the duplicate does.
+- **A client should name only what it ships.** `niffler-tui` pins this in
+  `tui/builtin_owner_test.go`: a builtin may bind to a base component's tool
+  (`manifest.yaml`), to `core`, or to nothing (a pure UI command) — never to
+  an external plugin's tool, which a human could remove underneath it.
+
+Making interactive surfaces declarable is a proposal, not shipped:
+[research/UI-DECLARATION.md](research/UI-DECLARATION.md) specifies an
+`x-harness.ui` hint (`table`, `form`, `picker`) as pure data, so a plugin
+could declare a picker today's clients render as text instead of forcing a
+client-side builtin.
 
 Checkpoint: on every catalog change core persists the merged table
 *first* (store kind `slash`, id `slash`: `{updatedAt, commands: [{name,
@@ -881,9 +923,28 @@ accounting, so summing frames can never double count.
 - **`outcome`** is `success`, `cancelled` (a `__cancel` control),
   `budget-exhausted` (a hard job budget: rounds, tool calls, tokens),
   `limit-exhausted` (a human soft limit the human declined or never answered),
-  `error` (LLM failure, empty reply, context-recovery-required) or `aborted`
-  (the turn left through an unexpected path). `turnError` keeps its string
-  detail; `reply` is empty for everything but `success`.
+  `stuck` (no progress: the same call returned the same result repeatedly —
+  see "No-progress detection"), `error` (LLM failure, empty reply,
+  context-recovery-required) or `aborted` (the turn left through an unexpected
+  path). `turnError` keeps its string detail; `reply` is empty for everything
+  but `success`. `stuck` is deliberately NOT `budget-exhausted`: the spend cap
+  is honest about what a turn consumed and dishonest about why, and a client
+  that retries a budget ending is doing something different from steering a
+  loop.
+- **No-progress detection.** A turn tracks a bounded ring of dispatch
+  fingerprints — tool, canonicalized arguments, and a digest of the committed
+  result. When `NIF_STUCK_REPEATS` (default 4, `0` disables) consecutive
+  dispatches share one fingerprint, core injects **one** steer naming the
+  repeated call through the normal steer lane; if the trajectory has not
+  changed after the same threshold again, the turn ends `stuck` with a
+  `turnError` naming the tool, the repeat count and that no progress was
+  observed. The result digest is what makes this safe: re-reading a file that
+  changed, polling a build whose output differs, or two `agent_run` children
+  returning different replies are identical at the call level and are
+  progress, not loops. A dispatch that ended in a death (`component-exited`,
+  `session-runner-exited`) or a transport failure contributes no digest and
+  breaks the run, so being interrupted never counts as going nowhere. Usage of
+  the completed rounds is reported as for any partial turn.
 - **Partial turns are honest.** A cancelled or budget-ended turn still reports
   the usage of the rounds that completed, and `providerResponses` /
   `toolCalls` say how far it got. A failed (retried) request contributes
@@ -984,8 +1045,24 @@ minutes. Neither is a cancellation or a guarantee that no effects landed;
 clients must not automatically resubmit the turn.
 
 - Presence = connection; component death detected by core via NATS disconnect
-  plus `reg.depart` (graceful) vs silence (crash). A Nim or Go SDK component
-  whose connection stays unhealthy past `NIF_RECONNECT_GRACE_S` re-attaches —
+  plus `reg.depart` (graceful) vs silence (crash). A crash is **propagated**:
+  when the supervisor reaps a child that did not publish its own departure it
+  emits the same `reg.depart` shape (`{name, pid}`), so every `reg.>`
+  follower — session runners included — drops exactly that process (surviving
+  replicas stay registered; the last pid dying drops the component).
+- **An in-flight call against a dead component fails fast.** A dispatch
+  waiting on `svc.<comp>.call` compares the live pid set against the one it
+  could have reached at dispatch, and completes within ~2 s (polled every
+  `500 ms`) with `[component-exited] <comp> died while '<tool>' was in flight —
+  the call was lost with it. The conversation is intact: once <comp>
+  re-registers, retry the call.` Only a **reap** is a signal: a slow but
+  registered component keeps its full cap, a replica group with a survivor is
+  never failed, and a process that died and was **restarted** counts as dead
+  for that call — a new process never received the old request, so "a replica
+  is alive again" is not recovery. This is not a timeout: the error says the
+  work stopped, and the remedy is a retry, not a longer cap.
+- An SDK component whose connection stays unhealthy past
+  `NIF_RECONNECT_GRACE_S` re-attaches —
   it re-resolves the bus (every candidate must be answered by a core serving
   this root, and no well-known port is guessed), rebuilds its subscriptions and
   re-publishes `reg.publish` on the fresh connection — rather than requiring a
@@ -1105,8 +1182,13 @@ Record (store kind `agentnotice`, id `<parentSession>:<zero-padded seq>`):
                 produced no reply>",
   "replyBytes": 12345,
   "fullReplyIn": "agent_status",
+  "check": "<adjudicated completion-claim block; absent when the reply made
+             no checkable claim>",
+  "checkCounts": { "contradicted": 1, "checked": 2 },
+  "falseCompletions": 1,
   "createdAt": 1765400000.0,
-  "deliveredAt": 1765400001.0, "deliveredVia": "wake|pull" }
+  "deliveredAt": 1765400001.0, "deliveredVia": "wake|pull",
+  "ackedAt": 1765400002.0 }
 ```
 
 The notice is a **pointer, not the reply**: `replyBytes` counts the
@@ -1116,8 +1198,34 @@ returns it). A model told only "your subagent finished" does not know to make
 a second call; the pointer is what makes the summary a delegation rather
 than a loss. Same convention as the tool-spill paths (`bash`, `mcp`, `fetch`).
 
+Before delivery the `agent` component adjudicates the child's completion
+claims against the receipts the host kept (see
+[Completion claims](#completion-claims-toolreceipt-false_completions)). When
+the reply made a checkable claim the notice also carries `check` (the
+rendered `corroborated` / `contradicted` / `unverified` verdict and any
+downgrade), `checkCounts` (`contradicted` and `checked`), and — only when a
+receipt refuted a claim — `falseCompletions`. The verdict precedes the prose:
+a parent that reads only the summary already knows what did not check out.
+`agent_status` re-derives the same fields, so a drained or never-seen notice
+still yields the verdict; a prose-only or advisory child carries none of
+them.
+
 Delivery is two-lane by **parent state**, and the durable record is written
 before either is attempted:
+
+- **Session provenance in a child process** (issue #101). A tool declaring
+  `x-harness.sessionId` receives, besides `__session.session`, a
+  `__session.provenance` object carrying the live turn's **resolved**
+  `model`, `provider` and `reasoning` — the same values the LLM request
+  carried, not a re-read of a different source. A component exports them to a
+  child process environment as `NIF_SESSION_ID`, `NIF_MODEL`, `NIF_PROVIDER`
+  and `NIF_REASONING_LEVEL`, so a command can report what drove it or call back
+  into the harness without a model-authored id. A value the turn never resolved
+  is **absent**, never an empty or stale variable, and the values are
+  harness-owned (an inherited value for the same name is never promoted into
+  provenance). Direct callers (`cli call bash ...`) and component-to-component
+  calls get nothing: they are not inside a turn. Child-environment only — never
+  in the request prefix or a schema, so prompt caching is unaffected.
 
 - **parent runner mid-turn** → the steer subject
   (`svc.session.<parent>.steer`) with a `notice` payload object instead of a
@@ -1126,14 +1234,23 @@ before either is attempted:
   machinery about a subagent, never something the human typed.
 - **otherwise** (idle, retired, or no runner) → **the agent component wakes
   the parent** (below); if that is declined the notice stays pending and the
-  parent's next turn pulls every pending notice at the top of the turn
+  parent's next turn reads every pending notice at the top of the turn
   (alongside steer and advisories), marking it `deliveredVia: "pull"`.
 
-Taking the pushed lane first is what prevents double delivery. Notices are
-best-effort throughout: a store or agent-component failure costs a notice,
-never a turn, and a completed job is never turned into a failed call.
-`agent_notices {session?, peek?}` drains manually (on demand) for callers
-that want to look without waiting for a turn.
+**A publish is an attempt; only the ack is a delivery.** Both lanes only
+READ the record, and the payload carries its durable `noticeId`, so the same
+settlement can arrive twice in one drain (published mid-turn and still
+pending) or come back after an ack that failed. The runner folds each notice
+at most once — deduplicated against the current projection and, for a notice
+in this drain, against canonical history, so a compaction that removed an
+appended notice cannot resurrect it — and sends `agent_notices {ack:
+<noticeId>}` only AFTER that append committed. `ackedAt` is therefore the
+delivery truth, and a publish the runner never folded (its runner died, the
+turn was cut off between publish and append) costs nothing: the record is
+still pending and the parent's next turn folds it. `agent_notices
+{session?, peek?}` only lists; `peek` is accepted for compatibility. Notices
+are best-effort throughout: a store or agent-component failure costs a
+notice, never a turn, and a completed job is never turned into a failed call.
 
 ### Busy-parent inbox (a turn cannot close over a settlement)
 
@@ -1261,24 +1378,51 @@ unreadable policy arrives as an explicit `unreadable: true` marker rather than
 absent. The snapshot is cached ~2 s per conversation so a human update is seen
 promptly without a store read per tool call.
 
-**Experimental foreground `bash` guard on Linux.** Policy-driven calls opt
+**Policy-driven foreground `bash` guard on Linux.** Policy-driven calls opt
 into `__sandbox`. Before launching, the guard resolves the policy's deny
 patterns — exact basenames only, `.env` by default — to the concrete files under
 the workspace and WRITE roots and hands them to the launcher as masks; a glob,
 path or otherwise unsupported pattern refuses the launch, because masking
-nothing while reporting protection is worse than not running. Read-only roots
-still have no launcher vocabulary, so a policy naming one refuses before
-execution. For supported inputs, strict bwrap mounts selected runtime and
-writable roots rather than the host root; backend availability and actual
-launch are separate facts. No whole-conversation sandbox is claimed.
+nothing while reporting protection is worse than not running. A READ-only root
+reaches the launcher as `--ro-allow`, an explicit read bind: it widens what a
+command can see and never what it can write, and a read-only root that overlaps
+a writable one refuses (the writable bind would shadow it). For supported
+inputs, strict bwrap mounts selected runtime, readable and writable roots rather
+than the host root; backend availability and actual launch are separate facts.
+No whole-conversation sandbox is claimed.
 
-**The filesystem tools are still unconfined by this document.** read, grep,
-edit, write and their siblings act under the workspace set, not the policy, so
-a conversation with `enabled: true` does not get a confined `read` — the
-promise above is about `bash` alone. Naming that here is deliberate: the
-release notes must not say "sandboxed" about a conversation whose edit tool
-still reaches anything the workspace set allows. `enforced` stays false for
-whole-conversation policy; see docs/research/SANDBOX-NEXT-SLICE.md. `sandbox_inherit
+**The in-process file tools honor the same policy** (`sdk/niffler/fsgate.nim`,
+issue #91 item 3). `read`, `edit`, `write`, `replace_across`, `undo_last_edit`,
+`grep` and `files` declare `x-harness.sandbox`, so dispatch hands them the same
+`__sandbox` document the guard gets, and each one decides at the single place
+where it opens (or creates) a file:
+
+- **confined** — a path must resolve (symlinks followed) inside the policy's
+  `readRoots` for a read and `writeRoots` for a write; the two sets are never
+  conflated, so a read approval is not a write approval. `denyPatterns` hide an
+exact basename anywhere inside those roots, and operator masks
+(`NIF_BASH_SANDBOX_MASKS`) still apply.
+- **unreadable** — refuse everything. A tool that met "no policy" would take
+  its unrestricted path; an unreadable policy is therefore its own state, never
+  the absent one.
+- **unconfined** — a policy that is off, or a direct bus call with no
+  conversation. Behavior is byte-identical to before this seam existed.
+
+`grep`/`files` also refuse a search ROOT outside the roots (the walk itself
+reads files) and filter returned lines by the same decision, since a traversal
+rooted inside an approved tree can still descend into a path no argument names.
+A refusal is a normal tool error whose text names the policy
+(`[E_SANDBOX] … outside this conversation's sandbox …`) so the model reports a
+policy decision rather than retrying variants of the same path.
+
+**What is still not confined, stated rather than implied.** This is the tools'
+own reach, not a kernel boundary: a component that reads a file without asking
+is unaffected until it is updated, `git`/`lsp`/`repomap` and other readers keep
+their existing behavior, and nothing here contains a hostile same-user process.
+The check is canonical-path-then-open, so it is a boundary against mistakes and
+ordinary probing, not a race-proof one. Whole-conversation confinement is
+still not claimed: `enforced` stays false and `state` stays `configured`, with
+`seams` naming which halves currently act on the policy. `sandbox_inherit
 {parent, sessionId, workspace}` is the hidden birth-path call a component uses
 to snapshot a parent's policy into a child; it is not a model-reachable tool.
 
@@ -1361,9 +1505,10 @@ their workspace and grants were fixed at birth (see "Subagent continuation").
 ## Peer fork and origin provenance
 
 Hidden client tool `agent_fork {source, cwd, fork?}` copies completed history
-using the same balanced cut as a supervised fork, prepares a conversation and
-pins its workspace without starting a turn. It returns `sessionId`, `cwd`,
-`origin`, and `checkpointCopied:false`: compaction checkpoints are not copied;
+using the same replayable-turn selection as a supervised fork, prepares a
+conversation and pins its workspace without starting a turn. It returns
+`sessionId`, `cwd`, `origin`, `fork`, and `checkpointCopied:false`:
+compaction checkpoints are not copied;
 the new conversation receives raw completed history. At birth it snapshots the
 source's explicit `providerOverride`/`modelOverride` selection through the
 runner's normal session controls, not the provider's serving/echo names. A
@@ -1408,15 +1553,17 @@ completed turns before its first request, so the child has READ the
 conversation instead of being told about it. Design and testing:
 docs/research/SUBAGENTS-PLAN.md P1.4 (DSH-STEAL §3).
 
-- **The seed is contiguous-from-0 and replay-valid**: `balancedPrefixLen`
-  walks the transcript with a pending-tool_calls count and stops at the
-  first record that breaks the provider invariants (a user message over
-  unanswered calls, an orphaned tool record, a closing assistant over
-  unanswered calls); a tail ending with pending calls is cut before the
-  dangling assistant. Blocks within that prefix open at a user message and
-  close at an assistant with no `tool_calls` — a steered turn's extra user
-  messages fold into the same block. The fork copies whole blocks only, so
-  the child's first request can never carry a dangling `tool_call_id`.
+- **The seed consists of replayable completed turns.** Blocks open at a user
+  message and close at an assistant with no `tool_calls`. Tool results must
+  match their outstanding call IDs. An interrupted or malformed block is
+  omitted, but the scan resumes at a later user message; later complete
+  turns are not lost. A steer with no outstanding calls can stay in the
+  same block. No tool result is fabricated and the source is not modified.
+  `sessionmeta.fork.skipped` (also returned in the peer fork's `fork` receipt)
+  counts non-summary/non-error source records skipped before or between
+  selected blocks in the requested range. It excludes the unfinished tail
+  and history deliberately excluded by `lastK`/`maxChars`. `uptoId` is the
+  last copied source ID, not a promise that every earlier record was copied.
 - **The one store-ownership exception**: this is the documented case where
   `agent` writes `message` records (core otherwise owns that kind). Safe
   because it is a one-time COPY written before the child's runner exists —
@@ -1565,6 +1712,34 @@ header (`approvals`, `limits`), so a resumed runner re-applies exactly what
 the human last chose, and both are echoed by the status readback and the turn
 result (`approvals`, `limits`) for UIs. Invalid values are refused with a
 clear error (unknown mode, unknown limit key, out-of-range value).
+
+### Controls while a turn is running
+
+A control call that carries ONLY live controls — `title`, `provider`, `model`,
+`thinking`, `approvals`, `limits`, `roots` — is served **during a running
+turn** instead of being refused with `busy`. The reply is the normal result
+with `applied: true`, `appliesTo: "next-turn"`, and the readback fields
+(`modelOverride`, `providerOverride`, `thinkingEffort`, `approvals`, `limits`,
+`grantedRoots`) so a client can render the change without a second call.
+
+Why this is honest rather than a loosened guarantee: every one of those
+controls is read by a turn only when it STARTS — model/provider/thinking go
+into the request, `approvals` is consulted per dispatch, `limits` are
+snapshotted at turn start, and `roots` feed the workspace set the write fence
+recomputes per dispatch (which is why a grant is the one that can apply *inside*
+the running turn, from its next tool call — the "between tool calls" promise the
+manual already made). A running turn never adopts a new model or effort: its
+request already carries the old ones, and saying so is the point of
+`appliesTo`.
+
+Everything else keeps the `busy` contract, because it genuinely needs the live
+turn's context or protects it: a content/attachment turn (turns never nest), an
+`invoke`, `compact`, `export`, `discovery`, `cwd`, `isolation` (both move a
+fence under a running turn) and `sandbox` (narrowing confinement below a live
+shell). The test is strict — every argument must be a live control — so a bare
+`session {sessionId}` status read is still refused mid-turn. Rationale and the
+copy-and-writeback hazard that makes a naive fix lose the change:
+[research/CONTROL-MIDTURN.md](research/CONTROL-MIDTURN.md).
 
 ### Client tool controls
 
@@ -1754,7 +1929,11 @@ keys:
   `""` for non-session callers) so the component can match
   `cancel.<component>` events against its in-flight work (see Cancellation).
   Carries no lease and does not fail closed, so a read-only tool may also use
-  it purely to learn its caller (`agent_list`, `agent_notices` do); core
+  it purely to learn its caller (`agent_list`, `agent_notices` do), and a
+  component may key per-conversation state by it — `skills`' `skill_load`
+  records each delivered body's digest under `<session>:<skill name>` so a
+  repeat answers `alreadyLoaded` instead of re-sending it, and `edit` keys its
+  undo/seen documents the same way. core
   overwrites any client-supplied `__session` for such tools at
   dispatch — the key is core-owned private context, never caller data.
 - `effect`: `"read"` or `"write"` (default) — how the fabric batch host
@@ -1773,6 +1952,21 @@ keys:
   so it opts in and an operator can revoke it per tool by removing the line.
   An elided result always keeps `role`, `tool_call_id` and `name` and carries
   a `context_recall` pointer, so pairing stays intact and nothing is lost.
+- `replay`: `"safe"` declares that issuing the SAME call twice is harmless, and
+  it is the only value that means anything — absent, unknown or an unregistered
+  tool is `never`. It answers a question `effect` and `derivable` do not:
+  *after a crash, may the model re-issue this call?* Its one consumer is the
+  synthesized result the load-time tool-pair repair writes for a call whose
+  result never reached the store (see "Tool dispatch records" below): the tool
+  and the replay answer are woven into that text, so the model is told whether
+  repeating the call is expected to be harmless or may duplicate work it
+  already did. Read-effect tools that observe and never mutate (`read`, `grep`,
+  `files`, core's `discover`/`context_status`/`activity_list`/`admission_get`)
+  declare it;
+  every mutation is left undeclared, which is the pessimistic default. It is
+  deliberately NOT `derivable`: re-obtaining a RESULT and re-issuing an EFFECT
+  are different questions, and a tool whose result cannot be reconstructed
+  (a one-shot build log) can still be perfectly safe to run twice.
 - `writes`: the tool mutates files, so the dispatch gate takes a write lease
   over them from the `locks` component before the call runs
   (docs/research/WRITE-ARBITRATION.md). Two shapes:
@@ -1879,14 +2073,19 @@ dispatch by bare name), but `selftest` is deliberately exempt — it exists
 on every implementing component by design, is hidden, and is addressed
 per subject (`svc.<component>.call`) by `/doctor`, never by bare name.
 
-**`/doctor`** (core tool `doctor`, also a declarative slash command) is the
-user entry point: core's own read-only probes (bus, store, llm/provider,
+**`/doctor`** (core tool `doctor`; the UIs expose it as a `/doctor` built-in,
+and core deliberately declares no slash command for it) is the user entry
+point: core's own read-only probes (bus, store, llm/provider,
 systemprompt, catalog size, conversations) plus a **self-test fan-out** —
 a `selftest` request to every registered component that implements one
 (skipping core itself and UI clients), results collected under
 `selftest: [{component, ok, summary, checks}]`. The fan-out is sequential
 (core serves one call at a time) with a per-component timeout (10s quick /
 120s deep); a timeout or transport error is a failed check, never a crash.
+The `doctor` tool declares `x-harness.timeoutMs` 240s (published as
+`toolTimeouts.doctor`), so a client awaiting the call directly — a slash
+command, say — waits for a deep pass instead of applying the control-plane
+norm.
 
 ## Store contract (`svc.store.call`)
 
@@ -2162,16 +2361,228 @@ messages, `rank` orders by relevance, `snippet` marks the matched span.
   below the harness's 8MiB. A publish over the cap fails and reports the
   size against the server's `max_payload`.
 
+## Cost accounting (`cost`, `limits.costUsd`)
+
+Every model in the resolved catalog already carried `cost.input`, `cost.output`
+and `cost.cache_read` (models.dev shape, **USD per 1M tokens**) and nothing read
+them, so a user watching a long autonomous run could see rounds and tokens but
+not whether a turn cost $0.02 or $2 — and had no way to stop a runaway loop on
+spend.
+
+### The `cost` object
+
+Rides the **same frame as the token counters it derives from**: `usage.cost` on
+the terminal turn/`done` frame and the session result, so a driver that already
+reads usage needs no second subscription.
+
+```
+{usd: <float|null>, microUsd: <int>, unpriced: bool, reason?: string,
+ model: "<what answered>", tokens: {uncachedPrompt, cachedPrompt, completion},
+ price: {input, output, cacheRead, unit, source}}
+```
+
+- **`usd` is `null` when unpriced, ALWAYS with `unpriced: true` and a `reason`**
+  — never `0`, which is indistinguishable from a genuinely free/local model.
+  The distinction is the whole point: "nothing was charged" and "nobody knows
+  what this cost" are different facts.
+- **`microUsd` is the exact integer** beside the display float. The ledger
+  counts micro-dollars because a float accumulated across a long conversation
+  drifts, and a re-derived total then disagrees with the per-turn frames.
+- **Cache reads are billed at `cache_read`, not `input`.** A cached prompt token
+  is a different product; billing it as input overstates a cache-friendly
+  harness by the whole point of prompt caching.
+  `usd = ((prompt − cached)·input + cached·cache_read + completion·output)/1e6`
+- **Priced from what ANSWERED** (`model` is the model in the response, so a
+  provider fallback is costed as what ran), never the requested pin.
+- **Rounding happens once per response**, not per component — three terms
+  rounded separately compound up to ~1.5 µUSD of error each time.
+
+### Persistence
+
+The cumulative total lives in the conversation header as `costMicroUsd` plus a
+**sticky** `costUnpriced`: once any response in a conversation used an unpriced
+model the total is unknown, and it is never presented as a number afterwards. It
+is recovered on resume beside `promptTokens`/`cacheRead`, so a restarted runner
+continues the ledger instead of restarting it.
+
+`session_info` exposes the same as `cost {unpriced, microUsd, usd, reason?}` —
+the read path for `cli`, the SPA and `niffler-tui`, so a client does not have to
+accumulate status frames.
+
+### The soft limit
+
+`/limit {costUsd: N}` (dollars, a float) is a **per-turn** soft budget, a peer of
+`rounds`/`tokens`/`seconds`: reaching it asks the human over the existing
+approval transport, and a decline ends the turn as `budget-exhausted` with a
+reason naming cost. `NIF_AUTO_CONTINUE=1` (or `NIF_AUTO_APPROVE=1`, which this
+repo's tests use) grants the extension. `/limit {}` clears it; unset changes
+nothing. An unpriced model can never trip it — there is no number to compare —
+which is why the unpriced rule above matters operationally and not just for
+display.
+
+Spend is checked **before each round**, like the other soft limits: the point is
+to stop spending, so a round that has already been paid for cannot be the thing
+that trips it.
+
+### Non-goals
+
+No provider billing calls, no invoice reconciliation, no automatic model
+downgrade, and no cross-conversation rollup — children keep their own meters, so
+a parent's total excludes its subagents' spend.
+
+## Completion claims (`toolreceipt`, `false_completions`)
+
+A subagent settles with **prose**, and nothing checked it: `agent_run` /
+`agent_spawn` returned the child's final reply, the completion tap wrote it to
+the `agentjob` record, and the parent received a status, some prose and no
+corroboration — so a child reporting "ran the suite, all green" or "wrote
+`docs/WIRE.md`" was believed whether or not the host ever observed that command
+or that write.
+
+Two pieces close that, and the split matters: **core records observations, the
+`agent` component judges claims against them.**
+
+### Receipts (store kind `toolreceipt`)
+
+One document per settled tool call the host actually observed, id
+`<convId>:<turnId>:<callId>`:
+
+```
+{kind: "command"|"write", tool, path?, command?, ok, failedCmd?,
+ callId, turnId, effect, replay, at, error?}
+```
+
+- **Written at the settle point** in `commitToolItem`, beside the dispatch
+  intent record it replaces — that is the one moment both the resolved schema
+  (`effect`, `replay`) and the outcome are in hand.
+- **Kept, unlike `toolintent`.** An intent is a window marker deleted when the
+  result commits; a receipt is the durable answer to "did this child really run
+  that?", which must survive the transcript being summarized or trimmed away.
+- **Only what the adjudicator needs**, never the raw arguments: a receipt is
+  evidence for a reviewer, not a second transcript.
+- **Write-effect and command tools only.** A `read` receipt would let a child
+  corroborate a read it never did, and nothing reads one.
+- **Best-effort.** A store refusal never fails a working turn; absence then
+  reads as *cannot be checked*, never as *contradicted*.
+
+### Adjudication (`agent`)
+
+`sdk/niffler/evidence.nim` is the pure rule set (no store, no bus, no clock):
+which sentences are claims, which class each belongs to, and what the receipts
+make of it. Three rules, each because the opposite would be worse than saying
+nothing:
+
+1. **A verdict DOWNGRADES; it never raises a status.** An unverifiable claim
+   cannot turn `done` into `failed`. The ledger is an honest negative, not a
+   gate — a gate here could strand a turn on the settlement path.
+2. **Uncovered means UNVERIFIED, never verified.** A claim about a judgment has
+   no receipt class; reporting it as checked would be the same lie, inverted.
+3. **A child cannot corroborate itself.** A path its own tool surface could not
+   have written (per the job's frozen allowlist and `x-harness.effect`) makes a
+   claim unverified **by construction** — saying "contradicted" would be an
+   accusation the host cannot actually make.
+
+Verdicts are `corroborated` / `contradicted` / `unverified`, and the parent
+receives them **before** the child's prose, in that priority: adjudicated
+verdict first, then the summary. Every downgrade names the specific missing or
+contradicted receipt.
+
+`agent_status` re-derives the same verdict on demand, so a parent that drained
+the notice — or was idle past the wake budget — still gets the check.
+
+### `false_completions`
+
+The count of adjudicated claims a receipt **contradicted**, per job: durable on
+the `agentjob` record, carried on the settlement notice, and reachable through
+`agent_status`. It is the honest negative against which delegated work is read,
+and the counter an eval harness consumes.
+
+A **prose-only or advisory child settles byte-for-byte as before** — no `check`
+field, no count. Adjudication is an addition to the settlement payload, never a
+gate that could strand a turn or block the notice/wake path.
+
+## The objective record (`goal`)
+
+A compaction checkpoint is a **model's paraphrase** of history. Summarize a
+summary three times and each pass is faithful to the previous summary rather
+than to the original request: the objective drifts, and nothing can detect it,
+because there is no authoritative copy to compare against. The same loss
+happens without compaction — `trimTurns` drops whole user requests.
+
+So the objective is kept outside the summarized span, in one record per
+conversation (component `goal`, store kind `goal`):
+
+```
+id  <convId>:current                    the record
+id  <convId>:rev<6-digit>               append-only revision history
+{version, objective, constraints[], acceptance[], status,
+ revision, updatedAt, updatedBy: "model"|"user"}
+```
+
+Status is `active` (or `paused`, which still governs) / `done` / `abandoned`.
+Nothing is inferred: the record is **declared**, never derived from the
+transcript. It is also not enforcement — a missing or broken `goal` component
+costs the mechanism, never a turn.
+
+### Who may write
+
+The model writes through `goal_set` / `goal_update` (both `onDemand`, so they
+never weigh the frozen toolset); a human writes through `goal_clear` and the UI.
+Two rules, in `sdk/niffler/goalrecord.nim:writeVerdict` so no caller re-derives
+them:
+
+- **a model never overwrites a record a human corrected.** The record says who
+  wrote it, and a model write against a `updatedBy: "user"` record is
+  `refused` — the human's correction stands until the human changes it. A model
+  may still *propose* a different objective in its reply.
+- **compare-and-set applies to every writer.** `baseRevision` from
+  `goal_status`: a base that moved is `refused`, not a silent last-writer-wins.
+
+An amendment never erases: omitted fields are unchanged, so adding a constraint
+cannot drop an acceptance criterion.
+
+### How it enters a conversation
+
+Three ways, all **history** and none of them a prefix change:
+
+1. the record is appended as a `role: user` message carrying a
+   `{revision, digest, baseline}` marker when a revision the conversation has
+   not seen is current (`drainGoal`, at a turn boundary);
+2. after a compaction or trim, the record is **restated verbatim**
+   (`baseline: true`) — the shape that says why the model is seeing it again.
+   This is the property the feature exists for: a summary cannot drift the
+   objective if the objective is re-stated from its own record;
+3. a record that stops governing renders an explicit `CLEARED` notice, never
+   silence — silence leaves the previous block standing in the model's mind.
+
+The runner derives which block is owed from the projection itself (newest
+`goal` marker vs the current record's digest), so a resumed runner reaches the
+same answer with nothing extra persisted. An unchanged objective is never
+re-appended: repeating it every turn would be a pure token tax.
+
+**Prompt-cache effect: appended history, never the frozen prefix.** A goal
+revision changes the request TAIL, so it must not emit `reset:*` — tested in
+`tests/t_goal.nim`.
+
+### What compaction gets
+
+The runner passes the record's raw objective to the compactor
+(`request.goal {text, authoritative: true, revision}`) and the component's
+instruction tells it to **copy that field word for word** and summarize the span
+as *progress against it*. The checkpoint's own `objective` therefore comes from
+the record, never from a reading of the messages it summarized; a compactor with
+no goal supplied behaves exactly as before.
+
 ## Tool-call pairing (repaired projections)
 
 Strict providers re-validate tool-call pairing on **every** request: each entry
 of an assistant message's `tool_calls` must be answered by a `tool` message
 carrying that `tool_call_id`, and every `tool` message must answer a call that
-is pending. A transcript can lose that shape with nobody editing it — a
-legacy runners could skip failed message writes, a runner can be killed
-mid-batch, or a fork can copy damaged history — and
-the damage is then **permanent**: every later request re-sends the same prefix
-and is refused identically, so the conversation can never run again.
+is pending. A transcript can lose that shape with nobody editing it — legacy
+runners could skip failed message writes, a runner can be killed mid-batch, or
+a fork can copy damaged history — and the damage is then **permanent**: every
+later request re-sends the same prefix and is refused identically, so the
+conversation can never run again.
 
 Canonical appends are create-only and ordered. If the store does not confirm
 an append, the turn stops with an explicit persistence error; the runner
@@ -2182,8 +2593,13 @@ Because of that the runner repairs the **projection** when it loads one
 (`healToolPairing`, once per load, not per round):
 
 - a call with no result gets one synthesized `tool` message — an honest
-  "[no result was recorded ... re-run it if you still need the result]", never
-  a fabricated success — placed after the batch's real results;
+  "[no result was recorded ... its OUTCOME IS UNKNOWN ...]", never a
+  fabricated success — placed after the batch's real results. Its wording is
+  sharpened by the dispatch records described in "Tool dispatch records"
+  below: with a record present it says the call **was dispatched** and reports
+  the tool's `x-harness.replay` answer; with none it says the call most likely
+  never started, while stating that a refused evidence write cannot be ruled
+  out;
 - a `tool` message answering no pending call, or a duplicate of one already
   answered, is dropped from the request.
 
@@ -2192,7 +2608,43 @@ Canonical history is **never** rewritten to do this: the store keeps its gap,
 function of stored history, so a resumed turn's prefix is byte-identical to the
 live one (prompt caching survives; one rebuild on the first affected load).
 The repaired entries are recorded durably in kind `toolpairrepair` (id = the
-conversation id, merged by call id / message id so re-deriving adds nothing),
-and writes that failed during a turn are recorded there as `action:"lost"` with
-the id the write consumed — the fact of a loss, not a copy of it. `context_status`
-reports the ledger as `toolPairRepair`.
+conversation id, merged by call id / message id so re-deriving adds nothing).
+Its entries are the derived repairs (`action:"synthesized"` / `"dropped"`); a
+canonical append the store refuses now STOPS the turn instead of being skipped
+and recorded after the fact, so there is no "lost write" ledger entry to carry.
+`context_status` reports the ledger as `toolPairRepair`.
+
+## Tool dispatch records (`toolintent`)
+
+Core persists the assistant message that declares `tool_calls` **before**
+dispatching, and each result **after** it completes. Between those two writes
+the intent to dispatch existed only in runner memory, so a runner killed inside
+that window left the stored transcript unable to distinguish two very different
+situations: the call ran and only its result was lost, or the call never
+started. The synthesized result above has to warn about both.
+
+The runner therefore writes one record per dispatched call, immediately before
+the request is published (kind `toolintent`, id
+`<convId>:<turnId>:<callId>`, value
+`{conversationId, turnId, callId, tool, component, argsDigest, replay,
+startedAt}`):
+
+- **Present at load ⇒ the call was dispatched.** The record is written before
+  the publish, so its existence is proof — the repair reports a possible
+  side effect it can name, with the arguments fingerprint and the tool's own
+  replay declaration.
+- **Absent ⇒ no evidence**, which the wording reports as "most likely never
+  started" and never as certainty. The write is best-effort: a store that
+  refuses it must not fail a working turn, so its absence cannot prove
+  anything.
+
+A record is deleted once its fate is settled — its result is in the loaded
+projection, or the repair reported it and the model has been told — so the
+kind does not grow with history and the next load does not blame a call
+twice. A record whose turn this load cannot see is left alone: it may belong
+to a live turn whose result is exactly what gets lost next. Records are swept
+with the conversation by `conversation_delete`.
+
+This is evidence, not a journal and not a lock. It does not resume a dead
+turn, does not replay anything, and never makes a turn fail. `context_status`
+reports surviving records under `dispatchIntents`.

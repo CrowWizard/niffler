@@ -15,8 +15,12 @@
 import std/[algorithm, json, math, monotimes, os, sequtils, sets, strutils,
     tables, times, unicode]
 import checksums/sha2
+{.push warning[Deprecated]: off.}
+import std/sha1   # same identity hash catalog.schemaFingerprint uses
+{.pop.}
 import natsnim
 import ../sdk/envelope
+import ../sdk/niffler/canonicaljson
 import ../sdk/checkout
 import ../sdk/niffler/jsonx
 import ../sdk/niffler/agentdefs
@@ -28,6 +32,7 @@ import admission
 import taskpolicy
 import ../sdk/niffler/codingartifact
 import ../sdk/niffler/sandboxpolicy
+import ../sdk/niffler/costmeter
 import attachments
 import approval
 # The wake/notice rules live in a leaf module so `dispatch` (which publishes
@@ -246,6 +251,18 @@ type
     ## a healthy session stays well under 50% after the first turns.
     cachePrompt*: int    ## Σ prompt_tokens over responses reporting usage
     cacheRead*: int      ## Σ cached_tokens (provider-served prefix hits)
+    costMicroUsd*: int   ## Σ cost of this conversation's responses, in
+                         ## MICRO-dollars (issue #82): integers, because a float
+                         ## ledger drifts and a re-derived total disagrees with
+                         ## the per-turn frames
+    costMicrosAtTurnStart*: int
+                         ## the conversation total when this turn began: the
+                         ## per-turn cost limit is a TURN budget, so it must not
+                         ## fire on spend from earlier turns
+    costUnpriced*: bool  ## sticky: TRUE once any response had no catalog price.
+                         ## The total is then UNKNOWN, and must never be
+                         ## presented as a number (a $0.00 would say the run was
+                         ## free, which is a different and wrong claim)
     ## Context identity (docs/research/COMPACTION.md §4.2): the node ledger
     ## is 1:1 with the projection (Session.messages) and canonicalHigh is
     ## the highest canonical seq represented in context — appends continue
@@ -304,7 +321,9 @@ type
                              ## `enforced: false` (SANDBOX-NEXT-SLICE.md).
     limitRounds*: int        ## the human's SOFT turn limits (/limit): when one
     limitTokens*: int        ## is reached the turn ASKS whether it may keep
-    limitSeconds*: int       ## going (0 = unset). The scoping budgets above
+    limitSeconds*: int
+    limitCostMicros*: int  ## per-turn soft spend budget in MICRO-dollars
+                           ## (issue #82); 0 = unset, which changes nothing       ## going (0 = unset). The scoping budgets above
                              ## stay hard — a job cannot negotiate its budget
     exposure*: ToolExposure
     taskPolicy*: JsonNode   ## Effective unattended task policy
@@ -340,7 +359,7 @@ type
     ## that conversation's own accounting.
     turnId*: string
     outcome*: string       ## success | cancelled | budget-exhausted |
-                           ## limit-exhausted | error | aborted
+                           ## limit-exhausted | stuck | error | aborted
     startedAt*: float
     durationMs*: int
     rounds*: int           ## provider responses that returned successfully
@@ -357,6 +376,11 @@ type
     reasoningReported*: bool
     provider*: string      ## provider/model of the last successful response
     model*: string
+    cost*: CostDelta       ## what this turn cost (issue #82); -1/`unpriced`
+                           ## when a model had no catalog price, never a
+                           ## fabricated zero
+    costModel*: string     ## the model the price came FROM (what answered,
+                           ## not what was requested)
 
 proc usageJson*(a: TurnAccounting): JsonNode =
   ## The per-turn usage object, shared verbatim by the final session result
@@ -385,6 +409,12 @@ proc usageJson*(a: TurnAccounting): JsonNode =
   if a.cacheReadReported: result["cacheReadTokens"] = %a.cacheReadTokens
   if a.cacheWriteReported: result["cacheWriteTokens"] = %a.cacheWriteTokens
   if a.reasoningReported: result["reasoningTokens"] = %a.reasoningTokens
+  # Cost rides the SAME frame as the token counters it is derived from
+  # (issue #82): a driver that already reads usage must not need a second
+  # subscription to learn what the turn cost. `usd` is null when unpriced —
+  # never 0, which would be indistinguishable from a free model.
+  if a.usageRounds > 0:
+    result["cost"] = costJson(a.cost, a.costModel)
 
 proc newPersister*(ct: CoreTools): Persister =
   ## Create a conversation header in the store and a persister for it.
@@ -494,6 +524,16 @@ proc providerMessage(v: JsonNode): JsonNode =
   if hasAttachments(v):
     result["attachments"] = v{"attachments"}
     result["attachText"] = v{"attachText"}
+
+proc recoverCost(v: JsonNode, costMicroUsd: var int,
+                 costUnpriced: var bool) =
+  ## Recover the cumulative spend on resume (issue #82): the same class of
+  ## state as promptTokens/contextUsed, so a restarted runner continues the
+  ## conversation's ledger instead of restarting it at zero.
+  if v{"costMicroUsd"} != nil and v{"costMicroUsd"}.kind == JInt:
+    costMicroUsd = v{"costMicroUsd"}.getInt(0)
+  if v{"costUnpriced"} != nil:
+    costUnpriced = v{"costUnpriced"}.getBool(false)
 
 proc recoverUsage(v: JsonNode, promptTokens: var int,
                   contextUsed: var int, ctxSize: var int) =
@@ -676,7 +716,14 @@ proc persistConversationRuntime(p: Persister, providerOverride, modelOverride, p
     "contextUsed": p.contextUsed,
     "promptTokens": p.promptTokens,
     "cachePrompt": p.cachePrompt,
-    "cacheRead": p.cacheRead
+    "cacheRead": p.cacheRead,
+    # Cumulative spend (issue #82), in MICRO-dollars: a float would drift over a
+    # long conversation and a reader that re-derives it from tokens would
+    # disagree with the turn frames. `costUnpriced` is sticky — once any
+    # response in this conversation had no catalog price, the total is unknown
+    # and must not be presented as a number.
+    "costMicroUsd": p.costMicroUsd,
+    "costUnpriced": p.costUnpriced
   }
   if p.cachePrompt > 0:
     fields["cacheHitRate"] = %round(float(p.cacheRead) * 100.0 /
@@ -846,6 +893,22 @@ const
   pruneTail = 1024        ## chars kept from the tail
   thinkingTombstonePrefix = "[thinking omitted — "  ## reasoning stub marker
 
+proc modelPrice*(ct: CoreTools, model: string): ModelPrice =
+  ## The catalog price for one model (issue #82), or UNPRICED when the catalog
+  ## has none.
+  ##
+  ## Read from the `llm_resolve` answer `resolveTurnConfig` already stored, and
+  ## memoized: the per-response path runs on every round, so it must be a table
+  ## lookup rather than a bus round trip. A model with no entry stays UNPRICED —
+  ## an unavailable catalog is not a free model, and `$0.00` would say it was.
+  if model.len == 0 or ct.priceBook == nil:
+    return ModelPrice(priced: false, source: "")
+  let hit = ct.priceBook.parsed.getOrDefault(model)
+  if hit.seen: return hit.price
+  let price = parsePrice(ct.priceBook.raw.getOrDefault(model), "catalog")
+  ct.priceBook.parsed[model] = (seen: true, price: price)
+  price
+
 proc attemptCompaction*(ct: CoreTools, p: var Persister,
                         messages: var seq[JsonNode],
                         frozenTools: JsonNode,
@@ -942,20 +1005,44 @@ proc reindexNodes(p: var Persister) =
   for i in 0 ..< p.nodes.len:
     p.nodes[i].projectionIndex = i
 
-proc lostToolResultText(name: string): string =
+proc lostToolResultText(name: string; intent: JsonNode = nil): string =
   ## The body of a synthesized tool result (healToolPairing): the harness
   ## cannot recover the bytes, and it also cannot know whether the call ran.
   ## It therefore reports an UNKNOWN OUTCOME, never "re-run it" — the dispatch
   ## may already have landed an edit, started a job or installed a plugin, so
   ## inviting a retry invited double effects (issue #143).
-  "ERROR: no result was recorded for this tool call (" & name &
-    ") — the call was in flight when its runner died, or its result never " &
-    "reached the store. Its OUTCOME IS UNKNOWN: the work may have taken " &
-    "effect. Check the workspace/receipts before repeating it, and prefer " &
-    "re-issuing a read over re-running a write."
+  ##
+  ## What it CAN add once a dispatch record exists (kind `toolintent`) is
+  ## whether THAT call was issued, and what the tool declares about being
+  ## issued twice. The asymmetry is deliberate and load-bearing:
+  ##
+  ## - a RECORD PRESENT is definitive: it is written before the request is
+  ##   published, so its existence proves the call was dispatched.
+  ## - a RECORD ABSENT is NOT proof of the opposite. That write is best-effort
+  ##   (a store that refused it must not fail a turn), so absence means "no
+  ##   evidence survived", never "it certainly did not run".
+  result = "ERROR: no result was recorded for this tool call (" & name & ")"
+  if intent != nil and intent.kind == JObject:
+    result.add " — THIS CALL WAS DISPATCHED and may already have taken " &
+      "effect: its dispatch record survived, but its result never reached " &
+      "the store. Its OUTCOME IS UNKNOWN — check the workspace/receipts " &
+      "before repeating it."
+    if intent{"replay"}.getStr("never") == "safe":
+      result.add " This tool declares replay safety (x-harness.replay: safe), " &
+        "so issuing it again is expected to be harmless."
+    else:
+      result.add " This tool declares NO replay safety, so re-running it may " &
+        "repeat work it already did; prefer re-issuing a read to see what " &
+        "landed."
+    return
+  result.add " — no dispatch record survived either, so the call most " &
+    "likely never started (a refused evidence write cannot be ruled out, so " &
+    "this is not proof). Its OUTCOME IS UNKNOWN: check the " &
+    "workspace/receipts before repeating it, and prefer re-issuing a read " &
+    "over re-running a write."
 
 proc healToolPairing*(convId: string, messages: var seq[JsonNode],
-                      nodes: var seq[CtxNode]):
+                      nodes: var seq[CtxNode], intents: JsonNode = nil):
     tuple[added, dropped: int, entries: JsonNode] =
   ## Make the rebuilt projection provider-VALID without rewriting history.
   ##
@@ -982,6 +1069,12 @@ proc healToolPairing*(convId: string, messages: var seq[JsonNode],
   ## lockstep. `entries` names every repair, for the durable ledger
   ## (recordToolPairRepair) — the rule stays derivable, the FACT of the loss
   ## does not have to be re-derived by every reader that wants to show it.
+  ##
+  ## `intents` is the conversation's surviving `toolintent` records (issue
+  ## #143), keyed by call id. They let a synthesized result say which calls
+  ## were actually DISPATCHED instead of warning generically — the difference
+  ## between "this may already have run" and "this most likely never started".
+  ## Their absence changes only the wording, never the shape of the repair.
   result = (added: 0, dropped: 0, entries: newJArray())
   var outMsgs: seq[JsonNode] = @[]
   var outNodes: seq[CtxNode] = @[]
@@ -1036,8 +1129,9 @@ proc healToolPairing*(convId: string, messages: var seq[JsonNode],
       inc i
     for p in pending:
       if answered.contains(p.id): continue
+      let intent = if intents == nil: nil else: intents{p.id}
       outMsgs.add(%*{"role": "tool", "tool_call_id": p.id, "name": p.name,
-                     "content": lostToolResultText(p.name)})
+                     "content": lostToolResultText(p.name, intent)})
       # A notice node: the entry stands for history the projection cannot
       # show, it is not canonical, and compaction may cover it like any other
       # synthetic node (§4.2). The id derives from the call id, so a resumed
@@ -1045,9 +1139,14 @@ proc healToolPairing*(convId: string, messages: var seq[JsonNode],
       let nodeId = convId & "#heal-" & p.id
       outNodes.add(CtxNode(source: nsNotice, id: nodeId,
                            projectionIndex: outMsgs.high))
-      result.entries.add(%*{"key": "synthesized:" & p.id,
+      var entry = %*{"key": "synthesized:" & p.id,
         "action": "synthesized", "callId": p.id, "name": p.name,
-        "assistant": assistantId, "node": nodeId, "at": epochTime()})
+        "assistant": assistantId, "node": nodeId, "at": epochTime()}
+      if intent != nil and intent.kind == JObject:
+        # Evidence, not inference: this call provably left the harness.
+        entry["dispatched"] = %true
+        entry["replay"] = intent{"replay"}
+      result.entries.add(entry)
       inc result.added
   if result.added == 0 and result.dropped == 0:
     result.entries = newJArray()
@@ -1302,8 +1401,9 @@ proc derivableStubEnabled*(): bool =
   ## still declare `x-harness.derivable` for anything of its own to qualify, so
   ## the tier is already opt-in per tool; this turns it off globally for an
   ## operator who would rather pay the window pressure than lose re-runnable
-  ## results. `NIF_STUB_DERIVABLE=0` disables it.
-  getEnv("NIF_STUB_DERIVABLE", "1") != "0"
+  ## results. Disable it with the declared `core.stubDerivable` setting (0)
+  ## or the historical `NIF_STUB_DERIVABLE=0` spelling.
+  coreSettingBool("stubDerivable", "NIF_STUB_DERIVABLE", true)
 
 const stubProtectRecent* = 4
   ## Messages at the very end of the projection the stub rung never touches:
@@ -1954,6 +2054,16 @@ proc resolveTurnConfig(ct: CoreTools, p: var Persister,
     resolveArgs["model"] = %modelOverride
   let resolved = ct.dispatchToolCall("llm_resolve", resolveArgs, 10_000)
   let selectedModel = resolved{"model"}.getStr(modelOverride)
+  # The catalog price for the model that resolved (issue #82). Cached raw and
+  # parsed lazily by modelPrice; ABSENT means the catalog has no price, which
+  # the wire reports as unpriced rather than as free.
+  if selectedModel.len > 0 and resolved{"cost"} != nil and
+      resolved{"cost"}.kind == JObject:
+    # Mutated THROUGH the ref: `ct` is a by-value copy here (CoreTools is an
+    # object), so only the shared ref payload can carry state forward. The book
+    # itself is constructed once, beside memoryStream in session.nim.
+    if ct.priceBook != nil:
+      ct.priceBook.raw[selectedModel] = resolved{"cost"}
   let resolvedContext = resolved{"context"}.getInt(0)
   if resolvedContext > 0 and resolvedContext != p.ctxSize:
     p.ctxSize = resolvedContext
@@ -2118,6 +2228,107 @@ proc drainMemory(ct: CoreTools, p: var Persister,
   if onEvent != nil:
     onEvent("memory", activity)
 
+proc goalBlockOwed(ct: CoreTools, p: Persister,
+                    messages: seq[JsonNode]):
+    tuple[owed: bool, baseline: bool, digest: string, revision: int,
+          text: string, governs: bool] =
+  ## Decide whether the conversation should see the objective record appended,
+  ## and in which shape. PURELY derived from the projection (issue #52
+  ## criterion 4): the history IS the state, exactly like the tool-pair repair
+  ## and the compaction ledger, so a resumed runner re-derives the same answer
+  ## without persisting anything extra.
+  ##
+  ## - the newest goal block still in the projection matches the current record
+  ##   → nothing is owed (no token tax on every turn);
+  ## - it matches a DIFFERENT revision → the objective moved, append the change;
+  ## - no goal block survives AND earlier history was reduced (a checkpoint or
+  ##   omission notice sits in the projection) → append the record VERBATIM as
+  ##   a baseline. This is the whole point: a summary cannot drift the
+  ##   objective if the objective is restated from its own record;
+  ## - no goal block and nothing was reduced → first appearance.
+  result.owed = false
+  result.baseline = false
+  let conv = p.convId
+  if conv.len == 0: return
+  # CHECK THE CATALOG FIRST — a local lookup, no round trip. Without this guard
+  # every turn paid a request/reply to a subject nobody serves when the goal
+  # component is absent (it is optional!), waiting out the full timeout. Ten
+  # contract tests with tight time budgets failed for exactly that reason, and
+  # the cost was invisible: a turn that is merely 4s slower looks like
+  # flakiness, not like this. A missing tool is the normal case, not an error.
+  if ct.cat.toolSchema("goal_context") == nil: return
+  let ctx = try:
+      ct.dispatchSubjectCall("svc.goal.call", "goal_context",
+        %*{"__session": {"session": conv}, "baseline": false}, 4000)
+    except CatchableError:
+      return
+  if ctx == nil or not ctx{"available"}.getBool(false): return
+  let currentDigest = ctx{"digest"}.getStr("")
+  let currentRev = ctx{"revision"}.getInt(0)
+  let text = ctx{"text"}.getStr("")
+  if text.len == 0: return
+  result.digest = currentDigest
+  result.revision = currentRev
+  result.text = text
+  result.governs = ctx{"governs"}.getBool(false)
+  # The newest block the conversation already holds, if any.
+  var seenDigest = ""
+  var seenRevision = 0
+  for i in countdown(messages.len - 1, 0):
+    let marker = messages[i]{"goal"}
+    if marker != nil and marker.kind == JObject:
+      seenDigest = marker{"digest"}.getStr("")
+      seenRevision = marker{"revision"}.getInt(0)
+      break
+  if seenDigest.len > 0 and seenDigest == currentDigest: return
+  var reduced = false
+  for n in p.nodes:
+    if n.source in {nsCheckpoint, nsNotice}:
+      reduced = true
+      break
+  result.owed = true
+  # The record is absent from a projection that HAS been reduced: restate it.
+  # A `changed` block would also be correct, but "restated because history was
+  # summarized" tells the model exactly why it is seeing the objective again,
+  # which is the difference between a reminder and a correction.
+  result.baseline = seenDigest.len == 0 and reduced
+  discard seenRevision
+
+proc drainGoal(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
+               onEvent: proc(kind: string, data: JsonNode) {.closure.}) =
+  ## Append the objective record as APPENDED HISTORY (issue #52 criterion 4/5).
+  ##
+  ## Never the frozen system prompt and never a `reset:*` rebuild: a goal
+  ## revision changes the request TAIL, so the cache prefix survives a change of
+  ## mind. The component decides what the record says; the runner decides when a
+  ## block is owed — the same split as the memory recall lane.
+  ##
+  ## A missing or broken goal component costs the mechanism, never the turn:
+  ## every failure here returns silently and the conversation proceeds with
+  ## today's behavior (criterion 6).
+  try:
+    let verdict = goalBlockOwed(ct, p, messages)
+    if not verdict.owed: return
+    var text = verdict.text
+    if verdict.baseline and ct.cat.toolSchema("goal_context") != nil:
+      # Re-fetch in the baseline shape so the block carries its own
+      # explanation. A second call is cheap (one store read) and it keeps ONE
+      # renderer authoritative for both shapes.
+      let ctx = ct.dispatchSubjectCall("svc.goal.call", "goal_context",
+        %*{"__session": {"session": p.convId}, "baseline": true}, 4000)
+      let rendered = ctx{"text"}.getStr("")
+      if rendered.len > 0: text = rendered
+    let marker = %*{"revision": verdict.revision, "digest": verdict.digest,
+                    "baseline": verdict.baseline, "governs": verdict.governs}
+    ctxAppend(p, messages,
+              %*{"role": "user", "content": text, "goal": marker})
+    if onEvent != nil:
+      onEvent("goal", %*{"sessionId": p.convId, "revision": verdict.revision,
+                         "baseline": verdict.baseline,
+                         "governs": verdict.governs})
+  except CatchableError:
+    discard
+
 func diagnosticMessage*(path, text: string, clean: bool): JsonNode =
   ## Display-only clean verdicts never enter the model projection.
   if clean: return nil
@@ -2185,6 +2396,18 @@ proc drainAdvisories(ct: CoreTools, p: var Persister,
     result += 1
   ct.adviseStream.queue.setLen(0)
 
+proc ackAgentNotice(ct: CoreTools, sessionId, noticeId: string) =
+  ## Retire ONE agent notice after its append committed. Best-effort: a failed
+  ## ack leaves the record pending, and the next drain's canonical-history
+  ## dedup (seenAgentNoticeIds) keeps it from folding twice — the notice is
+  ## never lost, and never delivered twice.
+  if noticeId.len == 0: return
+  if ct.cat.toolSchema("agent_notices") == nil: return
+  try:
+    discard ct.dispatchToolCall("agent_notices",
+      %*{"session": sessionId, "ack": noticeId}, 5_000)
+  except CatchableError: discard
+
 proc drainNotices*(ct: CoreTools, p: var Persister,
                   messages: var seq[JsonNode],
                   onEvent: proc(kind: string, data: JsonNode) {.closure.},
@@ -2211,8 +2434,13 @@ proc drainNotices*(ct: CoreTools, p: var Persister,
   ## turn was running (the parent was mid-turn when the child settled) are
   ## consumed from the queue first; anything still pending in the store is
   ## then pulled (the child settled while this conversation was idle).
-  ## Taking the queue first is what keeps a wake-delivered notice from being
-  ## delivered twice.
+  ##
+  ## Neither lane CONSUMES a notice: both only read it. The agent notice is
+  ## retired by an explicit ack, sent after the append below committed — the
+  ## same discipline the process outbox already uses. A publish proves only
+  ## that the runner queued it, so a turn cut off between the publish and the
+  ## append must find the notice still pending (docs/WIRE.md "Settlement
+  ## notices").
   let sessionId = p.convId
   # Fold the two lanes in order: what the steer channel pushed while this
   # turn was live (Lane 1), then whatever is still pending in the store
@@ -2225,7 +2453,7 @@ proc drainNotices*(ct: CoreTools, p: var Persister,
   var pending: JsonNode
   try:
     pending = ct.dispatchToolCall("agent_notices",
-      %*{"session": sessionId, "peek": false}, 5_000)
+      %*{"session": sessionId}, 5_000)
   except CatchableError:
     pending = nil
   let pulled = if pending != nil: pending{"notices"} else: nil
@@ -2284,6 +2512,38 @@ proc drainNotices*(ct: CoreTools, p: var Persister,
   for m in messages:
     if m{"notice"}{"kind"}.getStr("") == "process-exited":
       seenProcesses.incl(m{"notice"}{"processId"}.getStr(""))
+  # Subagent settlement notices: the projection is enough for the fold in this
+  # turn, but compaction may have removed a notice after its append committed
+  # and before its ack landed — then the record is still pending and would
+  # fold a second time. Read canonical history ONLY when such a notice is in
+  # this drain (the same bounded shape as the worktree-merge and fleet
+  # branches), and treat an unreadable history as "cannot prove" — in that
+  # case the per-turn projection is all we have.
+  var seenAgentNoticeIds = initHashSet[string]()
+  var seenAgentNoticeJobs = initHashSet[string]()
+  for m in messages:
+    let notice = m{"notice"}
+    if notice != nil and notice{"kind"}.getStr("") == "subagent-settled":
+      seenAgentNoticeJobs.incl(notice{"jobId"}.getStr(""))
+      seenAgentNoticeIds.incl(notice{"noticeId"}.getStr(""))
+    if m{"mail"} != nil and m{"mail"}{"kind"}.getStr("") == "parent-mail":
+      seenAgentNoticeIds.incl(m{"mail"}{"noticeId"}.getStr(""))
+  var hasAgentSettled = false
+  for n in inbound:
+    if n{"noticeId"} != nil or
+        (n{"kind"}.getStr("") == "subagent-settled" and n{"jobId"} != nil):
+      hasAgentSettled = true
+  if hasAgentSettled:
+    try:
+      for entry in ct.storeListAll("message", sessionId & ":"):
+        let value = entry{"value"}
+        if value{"notice"}{"kind"}.getStr("") == "subagent-settled":
+          seenAgentNoticeJobs.incl(value{"notice"}{"jobId"}.getStr(""))
+          seenAgentNoticeIds.incl(value{"notice"}{"noticeId"}.getStr(""))
+        if value{"mail"}{"kind"}.getStr("") == "parent-mail":
+          seenAgentNoticeIds.incl(value{"mail"}{"noticeId"}.getStr(""))
+    except CatchableError:
+      discard # cannot prove deduplication; the per-turn projection stands
   for n in inbound:
     if n{"kind"}.getStr("") == "worktreemerge":
       if not mergeHistoryKnown: continue
@@ -2367,8 +2627,16 @@ proc drainNotices*(ct: CoreTools, p: var Persister,
       let mailFrom = n{"from"}.getStr("")
       let text = n{"text"}.getStr("")
       let content = "[mail from the parent conversation]\n" & text
+      let noticeId = n{"noticeId"}.getStr("")
+      if noticeId.len > 0 and noticeId in seenAgentNoticeIds:
+        # Already in history (an ack that failed, or a re-read after a turn
+        # cut off post-append): retire it instead of folding it twice.
+        ackAgentNotice(ct, sessionId, noticeId)
+        continue
+      if noticeId.len > 0: seenAgentNoticeIds.incl(noticeId)
       noticeMsg = %*{"role": "user", "content": content,
-                     "mail": {"kind": "parent-mail", "from": mailFrom}}
+                     "mail": {"kind": "parent-mail", "from": mailFrom,
+                              "noticeId": noticeId}}
       eventId["kind"] = %"mail"
       eventId["from"] = %mailFrom
       eventId["content"] = %content
@@ -2404,6 +2672,17 @@ proc drainNotices*(ct: CoreTools, p: var Persister,
       let child = n{"child"}.getStr("")
       let summary = n{"summary"}.getStr("")
       let replyBytes = n{"replyBytes"}.getInt(0)
+      let noticeId = n{"noticeId"}.getStr("")
+      # BOTH lanes read the same record (a mid-turn publish no longer retires
+      # it), so the same settlement can arrive twice in one drain, and an ack
+      # that failed after a committed append can bring it back on the next
+      # turn. Fold it at most once.
+      if (noticeId.len > 0 and noticeId in seenAgentNoticeIds) or
+          (jobId.len > 0 and jobId in seenAgentNoticeJobs):
+        ackAgentNotice(ct, sessionId, noticeId)
+        continue
+      if noticeId.len > 0: seenAgentNoticeIds.incl(noticeId)
+      if jobId.len > 0: seenAgentNoticeJobs.incl(jobId)
       var content = "[subagent " & child & " " & status & "]"
       if summary.len > 0:
         content.add("\n" & summary)
@@ -2414,7 +2693,7 @@ proc drainNotices*(ct: CoreTools, p: var Persister,
       noticeMsg = %*{"role": "user", "content": content,
                      "notice": {"kind": "subagent-settled",
                                 "jobId": jobId, "child": child,
-                                "status": status}}
+                                "status": status, "noticeId": noticeId}}
       eventId["kind"] = %"subagent-settled"
       eventId["jobId"] = %jobId
       eventId["child"] = %child
@@ -2424,6 +2703,11 @@ proc drainNotices*(ct: CoreTools, p: var Persister,
     # 1:1 with the projection, and notices are runtime machinery it may
     # compact away like any other appended history (docs/research/COMPACTION.md §4.2)
     ctxAppend(p, messages, noticeMsg)
+    # Retire the source record ONLY now: the append above committed, which is
+    # the only proof the notice reached the conversation. Both agent lanes use
+    # one ack by the record's own id, so a notice that was published,
+    # re-read, and folded here is retired exactly once.
+    ackAgentNotice(ct, sessionId, n{"noticeId"}.getStr(""))
     if n{"kind"}.getStr("") == "process-exited":
       try:
         discard ct.dispatchToolCall("process_notices",
@@ -2880,7 +3164,7 @@ proc commitToolItem(ct: CoreTools, p: var Persister,
                     sessionId, turnId: string,
                     it: ToolCallItem, oc: ToolCallOutcome,
                     toolStartedAt: float, toolDurationMs: int,
-                    vision = true) =
+                    vision = true, progress: ProgressWatch = nil) =
   ## Shared post-processing for one executed tool call (serial or from a
   ## parallel wave): catalog pump, discovery recording, transcript append,
   ## persistence (with lifecycle telemetry), and the "done" toolcall event.
@@ -2948,6 +3232,32 @@ proc commitToolItem(ct: CoreTools, p: var Persister,
   ctxAppend(p, messages, toolMsg,
     %*{"turnId": turnId, "startedAt": toolStartedAt,
        "durationMs": toolDurationMs})
+  # The call's fate is settled the moment its canonical result lands (issue
+  # #143): delete the in-flight dispatch record, so the kind holds only calls
+  # that are genuinely in flight or genuinely lost. Ordered AFTER the append on
+  # purpose — if the append fails, the record staying is correct (the result is
+  # not durable, so the loss IS still open).
+  ct.settleToolIntent(p.convId, turnId, it.id)
+  # …and record what the host OBSERVED, as durable evidence for a later
+  # completion claim (issue #151). The intent record above is a WINDOW marker
+  # (deleted at this moment); the receipt is the opposite — it is kept, because
+  # it is the only thing that can answer "did this child really run that
+  # command?" after the transcript has been summarized or trimmed away.
+  #
+  # Written here, at the settle point, for the same reason the intent is
+  # deleted here: this is the one moment both the resolved schema (effect,
+  # replay) and the outcome are in hand. A failure is silent — evidence is
+  # best-effort, and the adjudicator's absence case is "cannot be checked".
+  block:
+    let schema = ct.cat.toolSchema(it.name)
+    var effect = "write"
+    var replay = "never"
+    if schema != nil and schema{"x-harness"} != nil:
+      let xh = schema["x-harness"]
+      if xh{"effect"} != nil: effect = xh{"effect"}.getStr("write")
+      if xh{"replay"} != nil: replay = xh{"replay"}.getStr("never")
+    ct.recordToolReceipt(turnId, it.id, it.name, it.args, oc.ok, effect,
+                         replay, (if oc.ok: "" else: oc.error))
   if resultImages.refs.len > 0:
     # Materialize into the projection through the ONE shared rule: the newest
     # images within the budget carry their data URL, an older one gets the
@@ -2990,6 +3300,17 @@ proc commitToolItem(ct: CoreTools, p: var Persister,
                              "error": oc.error,
                              "durationMs": toolDurationMs,
                              "at": epochTime()})
+  # Feed the no-progress detector (issue #135). The digest covers the RESULT as
+  # well as the call, so a poll whose answer changes is progress; a death
+  # contributes "" and breaks the run instead of counting as a repeat.
+  if progress != nil:
+    var digest = ""
+    # canonicalJson before hashing: two results that differ only in key order
+    # are the SAME answer, and std/json preserves insertion order.
+    if oc.ok: digest = $secureHash(canonicalJson(oc.value))
+    elif oc.value != nil and oc.value{"__partial"}.getBool(false):
+      digest = $secureHash(canonicalJson(oc.value))
+    progress.noteProgress(it.name, it.args, digest)
 
 proc sourceName(source: NodeSource): string =
   case source
@@ -3319,6 +3640,32 @@ proc attemptCompaction*(ct: CoreTools, p: var Persister,
   }
   if provider.len > 0: request["provider"] = %provider
   if model.len > 0: request["model"] = %model
+  # The authoritative objective, for a compactor that can cite it (issue #52).
+  # Supplied from OUTSIDE the span being summarized — that is the whole point:
+  # a summarizer that only sees the covered messages can paraphrase the
+  # objective, and three generations of paraphrase is drift.
+  var goalObjective = ""
+  block:
+    # Local catalog check before the round trip — see drainGoal's note. A
+    # compaction is rare, but the same rule holds: never pay a timeout to
+    # discover an optional component is absent.
+    if ct.cat.toolSchema("goal_context") == nil: break
+    try:
+      let ctx = ct.dispatchSubjectCall("svc.goal.call", "goal_context",
+        %*{"__session": {"session": p.convId}, "baseline": false}, 4000)
+      if ctx != nil and ctx{"available"}.getBool(false) and
+          ctx{"governs"}.getBool(false):
+        # The RAW objective, not the rendered block: the checkpoint's own
+        # `objective` field must read as a goal ("make the importer tolerate
+        # malformed CSV"), not as an XML frame.
+        goalObjective = ctx{"objective"}.getStr("")
+        if goalObjective.len > 0:
+          request["goal"] = %*{"text": goalObjective, "authoritative": true,
+                               "revision": ctx{"revision"}.getInt(0)}
+    except CatchableError:
+      # A missing goal component costs the citation, never the compaction
+      # (issue #52 criterion 6).
+      discard
   var cand: JsonNode
   try:
     cand = ct.dispatchToolCall(cfg.tool, request, cfg.timeoutMs)
@@ -3522,6 +3869,7 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
               thinkingEffort = "", turnContent = "", workspace = "",
               maxRounds = 0, maxCalls = 0, maxTokens = 0,
               limitRounds = 0, limitTokens = 0, limitSeconds = 0,
+              limitCostMicros = 0,
               allowlist: seq[string] = @[],
               turnError: var string): string =
   ## One user turn: chat → dispatch tool calls → append results.
@@ -3550,10 +3898,24 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
     ct.activeTurn.session = sessionId
     ct.activeTurn.id = turnId
     ct.activeTurn.advisories = 0
+    # Provenance starts from what we already know and is REPLACED by the
+    # resolved values below, once resolution answers (issue #101). Starting
+    # empty means a turn that never resolves exports nothing, rather than a
+    # value carried over from the previous turn.
+    ct.activeTurn.model = ""
+    ct.activeTurn.provider = ""
+    ct.activeTurn.thinkingEffort = thinkingEffort
+    # A new turn asks again: the memo of denied approvals is per turn, because a
+    # human may have changed their mind since the last one (and a resumed turn
+    # after a fix is exactly when they have).
+    clearApprovalDenials()
   defer:
     if ct.activeTurn != nil:
       ct.activeTurn.session = ""
       ct.activeTurn.id = ""
+      ct.activeTurn.model = ""
+      ct.activeTurn.provider = ""
+      ct.activeTurn.thinkingEffort = ""
   # Task-entry semantic recall: only the first substantive request, not every
   # turn/tool call. Missing memory is optional and must never fail a turn.
   # Query recall remains append-only; the ordinary drain records its activity.
@@ -3690,6 +4052,12 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
     status["turnId"] = %turnId
     resolvedProvider = status{"provider"}.getStr("")
     selectedModel = status{"model"}.getStr(selectedModel)
+    # Publish the RESOLVED identity for child-process provenance (issue #101).
+    # This is the same pair the request below carries, not a re-read of a
+    # different source — "env | grep NIF_" in a command must be truthful.
+    if ct.activeTurn != nil:
+      ct.activeTurn.provider = resolvedProvider
+      ct.activeTurn.model = selectedModel
     # Capability comes back on the same status frame; the Persister already
     # recorded it (resolveTurnConfig), so the turn reads it from there and an
     # older llm component that omits the field leaves the safe default.
@@ -3792,9 +4160,10 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
   # An empty completion (no content, no tool calls) is not an answer — it is
   # re-asked this many times before the turn fails as an explicit error.
   # NIF_EMPTY_REPLY_RETRIES=0 disables the re-ask (fail immediately).
-  let emptyReplyRetries = block:
-    try: parseInt(getEnv("NIF_EMPTY_REPLY_RETRIES", "2"))
-    except CatchableError: 2
+  # The declared `core` settings domain (config_patch core), with the
+  # historical env spelling as the migration fallback.
+  let emptyReplyRetries = max(0, coreSettingInt("emptyReplyRetries",
+                                                "NIF_EMPTY_REPLY_RETRIES", 2))
   # ---- conversation controls: the human's soft turn limits (/limit) --------
   # A soft limit is different in kind from the budgets above: reaching it asks
   # the human over the approval transport (tool "turn-limit", purpose
@@ -3805,9 +4174,11 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
   # unanswered or unreachable resolves to the same turn end the limit would have
   # caused anyway (fail closed; see docs/WIRE.md "Conversation controls").
   let turnStarted = epochTime()
+  p.costMicrosAtTurnStart = p.costMicroUsd
   var softRounds = limitRounds
   var softTokens = limitTokens
   var softSeconds = limitSeconds
+  var softCostMicros = limitCostMicros
   var humanContinues = 0
     ## How often the human extended a limit this turn (diagnostics only).
 
@@ -3822,6 +4193,9 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
     of "rounds": softRounds += max(limitRounds, 1)
     of "tokens": softTokens += max(limitTokens, 1)
     of "seconds": softSeconds += max(limitSeconds, 1)
+    # A granted cost extension adds one more budget's worth rather than a fixed
+    # step: "continue" on a $0.50 limit should buy another $0.50, not $0.01.
+    of "costUsd": softCostMicros += max(limitCostMicros, 1)
     else: discard
     echo "core: turn " & dimension & " limit continued by the human (" &
          detail & ")"
@@ -3847,6 +4221,9 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
                  %*{"limit": detail})
     finishTurn("limit-exhausted", err = msg)
 
+  # No-progress detection for this turn (issue #135). One watch per turn, so a
+  # repeat in a PREVIOUS turn never counts here.
+  var progress = newProgressWatch()
   while rounds < max(effMaxRounds, 1):
     rounds += 1
     # A cancel (agent_stop) ends the turn before the next LLM round: the
@@ -3858,6 +4235,38 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
       turnError = msg
       finishTurn("cancelled", err = msg)
       return ""
+    # No-progress detection (issue #135). Checked at the round boundary, before
+    # another LLM request is paid for: the fingerprint ring has already seen the
+    # call AND its result, so this fires only when the same call keeps producing
+    # the same answer. One steer is spent naming the repeat; if the trajectory
+    # has not changed after the same threshold again, the turn ends `stuck`
+    # rather than reporting a spend cap that misattributes the cause.
+    if progress != nil and progress.limit > 0 and progress.run >= progress.limit:
+      let repeats = progress.run
+      let tool = if progress.last.len > 0:
+                   progress.last.split('|')[0] else: "a tool"
+      if not progress.steered:
+        progress.steered = true
+        progress.run = 0
+        if ct.steerStream != nil:
+          ct.steerStream.queue.add(
+            "You have called `" & tool & "` " & $repeats &
+            " times with identical arguments and the identical result. That is " &
+            "not making progress. Change approach: use a different tool, " &
+            "different arguments, or explain what is blocking you and stop.")
+          echo "core: stuck detection — steered the turn away from a " &
+            "repeating `" & tool & "` call (" & $repeats & "x)"
+      else:
+        let msg = "turn made no progress: `" & tool & "` was called " &
+          $repeats & " times with identical arguments and identical results " &
+          "— the trajectory was steered once and did not change"
+        if onEvent != nil:
+          onEvent("status", %*{"sessionId": sessionId, "turnId": turnId,
+                   "stuck": true, "reason": msg, "tool": tool,
+                   "repeats": repeats})
+        turnError = msg
+        finishTurn("stuck", err = msg)
+        return ""
     # Per-turn token budget (subagent jobs): once the cumulative usage of
     # the completed rounds reaches the cap, no further LLM round starts —
     # the turn ends as budget-exhausted instead of spending more tokens.
@@ -3882,6 +4291,19 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
         let msg = limitMessage("tokens", detail)
         endTurnOnLimit(p, turnError, "tokens", detail, msg)
         return ""
+    # Spend (issue #82): checked BEFORE the next round, like the other soft
+    # limits — the point is to stop SPENDING, so spending another round first
+    # would defeat it. An unpriced model can never trip it (there is no number
+    # to compare), which is stated in the message rather than silently ignored.
+    if softCostMicros > 0 and p.costMicrosAtTurnStart >= 0 and
+        (p.costMicroUsd - p.costMicrosAtTurnStart) >= softCostMicros:
+      let spent = p.costMicroUsd - p.costMicrosAtTurnStart
+      let detail = "$" & usdString(spent, 4) & " (limit $" &
+                   usdString(softCostMicros, 4) & ")"
+      if limitExhausted("costUsd", detail):
+        let msg = limitMessage("costUsd", detail)
+        endTurnOnLimit(p, turnError, "costUsd", detail, msg)
+        return ""
     if softSeconds > 0 and epochTime() - turnStarted >= softSeconds.float:
       let detail = $int(epochTime() - turnStarted) & "s (limit " &
                    $softSeconds & "s)"
@@ -3897,6 +4319,7 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
     drainMap(ct, p, messages, onEvent)
     drainDiagnostics(ct, p, messages, onEvent)
     drainMemory(ct, p, messages, onEvent)
+    drainGoal(ct, p, messages, onEvent)
     discard drainAdvisories(ct, p, messages, onEvent, turnId)
     discard drainNotices(ct, p, messages, onEvent, turnId)
     # A conversation's direct schemas are immutable. New live capabilities
@@ -3930,6 +4353,7 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
         drainMap(ct, p, messages, onEvent)
         drainDiagnostics(ct, p, messages, onEvent)
         drainMemory(ct, p, messages, onEvent, force = true)
+        drainGoal(ct, p, messages, onEvent)
         discard drainAdvisories(ct, p, messages, onEvent, turnId)
         verdict = checkContext(p, messages, onEvent, turnId, toolTokens)
         if verdict.startsWith("pressure:") and
@@ -4135,6 +4559,7 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
               drainMap(ct, p, messages, onEvent)
               drainDiagnostics(ct, p, messages, onEvent)
               drainMemory(ct, p, messages, onEvent, force = true)
+              drainGoal(ct, p, messages, onEvent)
               discard drainAdvisories(ct, p, messages, onEvent, turnId)
               overflowVerdict =
                 checkContext(p, messages, onEvent, turnId, toolTokens)
@@ -4329,6 +4754,30 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
           completionDetails{"reasoning_tokens"}.getInt(0)
     if usedProvider.len > 0: turnAcct.provider = usedProvider
     if usedModel.len > 0: turnAcct.model = usedModel
+    # ---- cost of THIS response (issue #82) ----------------------------
+    # Priced from the model that actually ANSWERED (`usedModel`, which already
+    # accounts for a provider fallback), never the requested pin: a fallback to
+    # a cheaper model must be costed as what ran, or the number is a fiction.
+    #
+    # Best-effort and additive: an unreadable catalog yields an UNPRICED delta,
+    # which the wire reports as null. Cost must never fail a turn.
+    if usageObj.len > 0:
+      try:
+        let price = ct.modelPrice(usedModel)
+        let delta = costOf(price, TokenUsage(
+          promptTokens: usageObj{"prompt_tokens"}.getInt(0),
+          completionTokens: usageObj{"completion_tokens"}.getInt(0),
+          cacheReadTokens: usageObj{"prompt_tokens_details"}{"cached_tokens"}.getInt(0),
+          cacheWriteTokens: usageObj{"prompt_tokens_details"}{"cache_write_tokens"}.getInt(0)))
+        turnAcct.cost = turnAcct.cost + delta
+        # Fold into the CONVERSATION ledger too (issue #82): the turn
+        # frame reports this turn, the header carries the total, and a
+        # resume continues rather than restarts it.
+        p.costUnpriced = p.costUnpriced or delta.unpriced
+        if not delta.unpriced: p.costMicroUsd += delta.microUsd
+        if usedModel.len > 0: turnAcct.costModel = usedModel
+      except CatchableError:
+        discard
     # token accounting for the context check on the next round
     if usageObj{"prompt_tokens"} != nil:
       p.promptTokens = usageObj{"prompt_tokens"}.getInt(0)
@@ -4614,6 +5063,17 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
             args = copy(args)
             args["__capture"] = %false
           calls.add((w.name, args))
+        # Record the intent to dispatch BEFORE anything is published (issue
+        # #143): the store then holds proof that these calls left the harness,
+        # which is what a resumed conversation needs to tell "dispatched, result
+        # lost" from "never ran". Best-effort — see recordToolIntents.
+        var intents: seq[ToolIntent] = @[]
+        for k, w in wave:
+          intents.add((turnId: turnId, callId: w.id, tool: w.name,
+                       component: ct.cat.toolIndex.getOrDefault(w.name),
+                       argsDigest: argsDigest(w.args),
+                       replay: ct.replayDeclaration(w.name)))
+        ct.recordToolIntents(intents)
         var outcomes: seq[ToolCallOutcome] = @[]
         try:
           outcomes = ct.dispatchToolCalls(calls)
@@ -4628,7 +5088,8 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
                           parseFailed: false, rawArgs: ""),
                          (if k < outcomes.len: outcomes[k]
                           else: ToolCallOutcome(error: "no outcome")),
-                         waveStartedAt, waveDurationMs, turnVision)
+                         waveStartedAt, waveDurationMs, turnVision,
+                         progress)
         continue
       let it = items[idx]
       inc idx
@@ -4682,6 +5143,14 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
             # Private capture intent lets source tools separate exact bytes
             # from rendered notices. Never trust a model-supplied flag.
             callArgs["__capture"] = %(saveName.len > 0)
+          # Intent before the call leaves (issue #143), for the same reason as
+          # the wave path above. A parse-failed call never reaches here — it
+          # was never dispatchable, so it must not claim to have been.
+          ct.recordToolIntents(@[(turnId: turnId, callId: it.id,
+                                  tool: it.name,
+                                  component: ct.cat.toolIndex.getOrDefault(it.name),
+                                  argsDigest: argsDigest(it.args),
+                                  replay: ct.replayDeclaration(it.name))])
           let value = ct.dispatchToolCall(it.name, callArgs)
           if value != nil and value{"__toolError"}.getBool(false):
             oc = ToolCallOutcome(ok: false, value: value,
@@ -4705,9 +5174,20 @@ proc runTurn*(ct: CoreTools, p: var Persister, messages: var seq[JsonNode],
               oc = ToolCallOutcome(ok: true, value: receipt)
         except CatchableError as e:
           oc = ToolCallOutcome(error: e.msg)
+      # NOTE: a denied approval is NOT a reason to end the turn. Two shipped
+      # contracts require that a denied tool result stays a tool result and the
+      # conversation continues (t_controls' stale-cancel case and
+      # t_session_usage both rely on it).
+      #
+      # The real cost of the subagent incident was not the denial but the
+      # repeated approval TIMEOUTS: each retry waited the full 300 s again. That
+      # is fixed at the gate instead — `approvalDeniedThisTurn` (see
+      # dispatch.nim) remembers the decision for the rest of the turn, so every
+      # repeat refuses in milliseconds while the turn proceeds normally.
       let toolDurationMs = (getMonoTime() - toolStarted).inMilliseconds
       commitToolItem(ct, p, messages, exposure, onEvent, sessionId, turnId,
-                     it, oc, toolStartedAt, toolDurationMs, turnVision)
+                     it, oc, toolStartedAt, toolDurationMs, turnVision,
+                     progress)
 
   # The only way out of the round loop without a return is the round budget:
   # end the turn loudly. A silent empty reply here reads exactly like a hang
@@ -4797,8 +5277,104 @@ proc resolveWorkspace(root, requested: string): tuple[ok: bool, path, error: str
     return (false, "", "cwd is not a directory: " & requested)
   (true, candidate, "")
 
+proc workspaceGone(workspace: string): bool =
+  ## Has the conversation's own workspace directory disappeared?
+  ##
+  ## A worktree can be removed while the conversation that lived in it keeps
+  ## going (`git_worktree {op: rm}`, `/worktree rm`, a hand-deleted tree).
+  ## From then on nothing in the conversation can run — bash refuses with
+  ## "cwd is not a directory" and every path-shaped argument resolves against
+  ## a tree that is not there — INCLUDING the control calls that could repair
+  ## it, which is the dead end this predicate opens. An empty workspace is not
+  ## "gone": it still means the harness-root default.
+  if workspace.strip().len == 0: return false
+  not dirExists(normalizedPath(workspace))
+
+proc announceWorkspace(ct: CoreTools, sessionId, workspace: string) =
+  ## Tell components that key off workspace identity — repomap builds a map per
+  ## workspace, lsp warms servers for the languages present — which tree this
+  ## conversation is in NOW. Fire-and-forget: a warmup failure must never fail
+  ## discovery.
+  try:
+    ct.nc.publish("ev.workspace.opened",
+      Envelope(v: 1, id: newId(), kind: ekEvent,
+               payload: %*{"workspace": workspace,
+                           "conversationId": sessionId}).encode())
+  except CatchableError as e:
+    echo "core: WARNING workspace.opened publish failed: " & e.msg
+
+proc recordLostWorkspace(ct: CoreTools, sessionId: string,
+                         entry: var Session): bool =
+  ## A conversation whose workspace directory has vanished falls back to the
+  ## harness root and is recorded as UNPINNED (a fallback is not a choice).
+  ## Returns true when it moved.
+  ##
+  ## Without this a removed worktree was unrecoverable: re-resolution required
+  ## the stored path to exist, so every call failed outright — and the control
+  ## call that could repin it failed the same way. The conversation could not
+  ## be repaired from inside itself, and a new conversation could not continue
+  ## its transcript. Falling back is the honest answer for a directory nobody
+  ## can work in; it stays repinnable because nobody chose it, and the pinned
+  ## flag described a decision about a path that no longer exists.
+  if not workspaceGone(entry.workspace): return false
+  let lost = entry.workspace
+  entry.workspace = ct.root
+  echo "core: WARNING conversation " & sessionId & " workspace " & lost &
+       " no longer exists — falling back to the harness root " & ct.root
+  var update = %*{"cwd": entry.workspace, "cwdPinned": false}
+  # Worktree isolation without its worktree is the same stale fact as the dead
+  # path, and the more dangerous half: the fence would confine writes to a tree
+  # that does not exist. `isolation: worktree` is only accepted for a LINKED
+  # worktree (the narrow grant's premise), so a fallback to the harness root
+  # cannot keep it — clear it back to shared rather than leave a policy nobody
+  # can satisfy.
+  block:
+    var storedIso = entry.isolationScope
+    if storedIso.len == 0:
+      try:
+        storedIso = ct.storeGetItem("conversation", sessionId)
+          .value{"isolation"}.getStr("")
+      except CatchableError:
+        storedIso = ""
+    if storedIso.strip().toLowerAscii() == "worktree":
+      entry.isolationScope = "shared"
+      update["isolation"] = %""
+      echo "core: WARNING conversation " & sessionId &
+           " isolation reset to shared — its worktree is gone"
+  # Park the loss for the next TURN: a control call (a status readback, a
+  # `/workspace` repin) is often what settles it, and that call runs no turn to
+  # carry the notice. The turn path reads this back, appends one `workspace-lost`
+  # message and clears it.
+  update["workspaceLost"] = %*{"lost": lost, "at": epochTime()}
+  try:
+    ct.updateConversationHeader(sessionId, update)
+  except CatchableError as e:
+    echo "core: WARNING cannot persist the workspace fallback: " & e.msg
+  true
+
+proc appendWorkspaceRecovery(p: var Persister, messages: var seq[JsonNode],
+                             lost, landed: string, onEvent: proc(kind: string,
+                               data: JsonNode) {.closure.}) =
+  ## Append (never splice) the record of a workspace that died under a live
+  ## conversation, so the model's history explains the change instead of
+  ## silently relocating its work. A user-role notice with structural
+  ## provenance, exactly like the settlement notices.
+  let content = "[workspace no longer exists: " & lost &
+                " — this conversation now works in " & landed &
+                "]\nThe tree it was working in was removed (a deleted or closed " &
+                "worktree). Paths from earlier turns refer to the old " &
+                "workspace; ask the human where the work should continue " &
+                "if that is unclear."
+  ctxAppend(p, messages, %*{"role": "user", "content": content,
+                            "notice": %*{"kind": "workspace-lost",
+                                          "id": "workspace-lost:" & lost,
+                                          "lost": lost, "landed": landed}})
+  if onEvent != nil:
+    onEvent("notice", %*{"kind": "workspace-lost", "lost": lost,
+                          "landed": landed, "content": content})
+
 proc repinWorkspace(ct: CoreTools, sessionId: string, entry: var Session,
-                    requested: string, args: JsonNode): string =
+                    requested: string): string =
   ## Apply an explicit `cwd` request to a conversation's workspace. Returns ""
   ## when the request was accepted (or is a no-op), or the refusal message.
   ##
@@ -4818,7 +5394,12 @@ proc repinWorkspace(ct: CoreTools, sessionId: string, entry: var Session,
   ##   prompt embeds the harness root, never the workspace path, so moving costs
   ##   no prompt-cache rebuild.
   ## - CHOSEN (turns exist and a workspace was picked) is immutable: a resume
-  ##   must resolve context and paths exactly as the original turn did.
+  ##   must resolve context and paths exactly as the original turn did —
+  ##   EXCEPT when the chosen directory no longer exists (a removed worktree).
+  ##   Immutability protects a resume's identical context; it cannot protect a
+  ##   tree that is gone, and the alternative is a conversation nobody can work
+  ##   in or repair. A request from a dead workspace is therefore accepted, and
+  ##   leaves the conversation unpinned again so it can be repinned once more.
   ##
   ## "Pristine" is asked of the STORE, not of entry.messages: a runner that only
   ## answered a control call holds an empty list for a conversation with
@@ -4829,12 +5410,29 @@ proc repinWorkspace(ct: CoreTools, sessionId: string, entry: var Session,
   let resolved = resolveWorkspace(ct.root, requested)
   let refusal = "conversation cwd is immutable once turns exist (currently " &
                 entry.workspace & "); start a new conversation to work elsewhere"
-  if not resolved.ok: return resolved.error
+  # A DEAD workspace is what makes a repin request admissible at all; the
+  # caller has already settled the fallback (recordLostWorkspace), so a request
+  # that does not resolve is the caller's own bad path and stays refused.
+  let dead = workspaceGone(entry.workspace)
+  if not resolved.ok:
+    # EXCEPT when the request is the corpse itself: a client that was STARTED in
+    # the removed tree sends its own launch directory as this conversation's
+    # `cwd` on every fresh turn and retry, and answering "cwd is not a
+    # directory" to a path core already knows is gone re-creates the dead end.
+    # An echo of the dead workspace is not a typo — accept it and let the
+    # fallback below land the conversation somewhere real.
+    if dead and explicit:
+      let asked = normalizedPath(
+        if requested.isAbsolute(): requested else: ct.root / requested)
+      if asked == normalizedPath(entry.workspace): return ""
+    return resolved.error
   # An EMPTY cwd is not a workspace choice: it would resolve to the harness root
   # and weld that back in through the side door. It stays refused rather than
   # read as "no request", which is the rule a client must not have to know —
-  # omit the key to leave the workspace alone.
-  if not explicit: return refusal
+  # omit the key to leave the workspace alone. From a dead workspace an empty
+  # cwd is the recovery request: land on the root rather than stay in a tree
+  # that is not there.
+  if not explicit and not dead: return refusal
   if resolved.path == entry.workspace:
     # Explicitly choosing the default is still a choice, even though there is
     # no path change. Persist it so a later resume cannot silently move it.
@@ -4849,9 +5447,13 @@ proc repinWorkspace(ct: CoreTools, sessionId: string, entry: var Session,
   let pristine = not hasTurns and
     (entry.messages.len == 0 or
      (entry.messages.len == 1 and entry.messages[0]{"role"}.getStr("") == "system"))
-  if not pristine and workspaceChosen(ct, sessionId):
+  if not pristine and workspaceChosen(ct, sessionId) and not dead:
     return refusal
   entry.workspace = resolved.path
+  # A move out of a DEAD workspace lands UNPINNED: the human's real choice was
+  # the tree they removed, not this replacement, and an unpinned workspace
+  # stays repinnable — which is the whole point of getting here.
+  let pin = not dead
   if pristine and entry.messages.len == 1:
     # The constitution was already frozen (legacy control-call freeze):
     # re-resolve it against the corrected workspace and refresh both the
@@ -4861,27 +5463,422 @@ proc repinWorkspace(ct: CoreTools, sessionId: string, entry: var Session,
                                  birthHeader{"persona"}.getStr(""))
     try:
       ct.updateConversationHeader(sessionId,
-        %*{"systemPrompt": sp, "cwd": entry.workspace, "cwdPinned": true})
+        %*{"systemPrompt": sp, "cwd": entry.workspace, "cwdPinned": pin})
     except CatchableError as e:
       echo "core: WARNING cannot persist system prompt (store down?): " & e.msg
     entry.messages[0]{"content"} = %sp
   else:
     try:
       ct.updateConversationHeader(sessionId,
-        %*{"cwd": entry.workspace, "cwdPinned": true})
+        %*{"cwd": entry.workspace, "cwdPinned": pin})
     except CatchableError as e:
       echo "core: WARNING cannot persist cwd (store down?): " & e.msg
-  try:
-    ct.nc.publish("ev.workspace.opened",
-      Envelope(v: 1, id: newId(), kind: ekEvent,
-               payload: %*{"workspace": entry.workspace,
-                           "conversationId": sessionId}).encode())
-  except CatchableError as e:
-    echo "core: WARNING workspace.opened publish failed: " & e.msg
+  announceWorkspace(ct, sessionId, entry.workspace)
 
 func steerSubject*(sessionId: string): string
   ## Forward declaration: `session {stop: true}` publishes to this subject, and
   ## it is defined far below with the turn machinery.
+
+const liveControlKeys* = ["title", "provider", "model", "thinking", "approvals",
+                          "limits", "roots"]
+  ## The conversation controls that can be applied to a RUNNING conversation
+  ## (docs/research/CONTROL-MIDTURN.md). Every one of them is read by a turn
+  ## only when that turn starts — model/thinking/provider go into the request,
+  ## approvals are consulted per dispatch, limits are snapshotted, roots feed
+  ## the workspace set the fence recomputes per dispatch — so applying one
+  ## mid-turn is honest: it takes effect from the next turn (or, for roots,
+  ## from the next tool call), never inside the one already running.
+  ##
+  ## Deliberately NOT here: `cwd` and `isolation` (they move a fence under a
+  ## running turn), `sandbox` (narrows confinement below a live shell),
+  ## `compact`, `export`, `invoke`, `discovery` (they read or mutate the live
+  ## projection). Those keep being refused with `busy`.
+
+type ControlApply* = object
+  handled*: bool     ## at least one live control key was present
+  error*: JsonNode   ## nil on success; an {"error": …} object otherwise
+  applied*: JsonNode ## readback of the fields this call changed
+
+proc applyLiveControls*(ct: CoreTools, sessionId, workspace: string,
+                        args: JsonNode, allowDispatch, isChild: bool):
+                          ControlApply =
+  ## Validate, persist and report the live conversation controls.
+  ##
+  ## ONE implementation, two callers: `handleSessionCall` (the runner's normal
+  ## path, where a turn may follow) and the runner's mid-turn pump, which
+  ## serves these controls while a turn is running instead of answering
+  ## `busy`. The anti-mirror rule is why this is a proc rather than a copy:
+  ## two definitions of "what a valid thinking level is" drift, and the one
+  ## people read is the wrong one.
+  ##
+  ## It is written against the conversation HEADER (plus the `grantedroot`
+  ## document for `roots`), never against a `Session` — that is what makes it
+  ## callable without the live turn's context. The caller is responsible for
+  ## copying `applied` onto its in-memory session.
+  ##
+  ## `allowDispatch` is false in the mid-turn path, where a bus call from
+  ## inside an in-flight dispatch would re-enter the dispatch gate on a
+  ## queue that could hand back another control. The one dispatch a control
+  ## wants is the provider pin for a model selection; with dispatch denied the
+  ## model is recorded alone and the pin is deferred (the runner heals a
+  ## half-pin when it next loads the header, and reconcileLiveControls does
+  ## it at the end of the running turn).
+  result = ControlApply(handled: false, error: nil, applied: newJObject())
+  if args == nil or args.kind != JObject: return
+  var touched = false
+  for key in liveControlKeys:
+    if args.hasKey(key): touched = true
+  if not touched: return
+  result.handled = true
+  let applied = result.applied
+  # A subagent inherits its parent's controls; only the human driving the
+  # conversation may change them. Checked from the durable lineage relation
+  # (never from anything the caller supplies), and ONLY for the controls that
+  # are policy rather than presentation.
+  proc refuseBecauseChild(): JsonNode =
+    %*{"error": "conversation controls are human-only: a subagent inherits " &
+               "its parent's settings and cannot change them",
+       "code": "human-only"}
+  let policyKeys = ["approvals", "limits", "roots"]
+  var touchesPolicy = false
+  for key in policyKeys:
+    if args.hasKey(key): touchesPolicy = true
+  if touchesPolicy and isChild:
+    result.error = refuseBecauseChild()
+    return
+
+  if args.hasKey("title"):
+    let title = args{"title"}.getStr("").strip()
+    if title.len > 0:
+      ct.updateConversationHeader(sessionId, %*{"title": shortTitle(title)})
+      applied["title"] = %shortTitle(title)
+
+  # Provider and model form ONE pin: a model id is only meaningful under the
+  # provider it was chosen from, so a model-only selection resolves the
+  # effective provider at the moment of selection and persists both fields in
+  # the same header write. Without that, `modelOverride` alone kept resolving
+  # against whatever the harness-global provider happened to be later.
+  var providerPin = ""
+  var modelSelection = ""
+  if args.hasKey("provider"):
+    providerPin = args{"provider"}.getStr("").strip()
+    if providerPin.len == 0:
+      # Clearing the provider clears the model with it: a model without its
+      # provider is the half-pin this comment exists to prevent.
+      ct.updateConversationHeader(sessionId,
+        %*{"providerOverride": "", "modelOverride": ""})
+      applied["providerOverride"] = %""
+      applied["modelOverride"] = %""
+      modelSelection = ""
+    else:
+      ct.updateConversationHeader(sessionId, %*{"providerOverride": providerPin})
+      applied["providerOverride"] = %providerPin
+  if args.hasKey("model"):
+    modelSelection = args{"model"}.getStr("").strip()
+    var pinned = providerPin
+    if modelSelection.len > 0 and pinned.len == 0:
+      let header = loadConversationHeader(ct, sessionId)
+      pinned = header{"providerOverride"}.getStr("").strip()
+    if modelSelection.len > 0 and pinned.len == 0:
+      if allowDispatch:
+        try:
+          let res = ct.dispatchToolCall("llm_resolve",
+            %*{"model": modelSelection}, 10_000)
+          pinned = res{"provider"}.getStr("").strip()
+        except CatchableError:
+          discard     # the turn surfaces an unresolvable model itself
+      else:
+        applied["providerPin"] = %"deferred"
+    ct.updateConversationHeader(sessionId, %*{
+      "providerOverride": pinned, "modelOverride": modelSelection})
+    applied["modelOverride"] = %modelSelection
+    applied["providerOverride"] = %pinned
+
+  if args.hasKey("thinking"):
+    let effort = args{"thinking"}.getStr("").strip()
+    if effort notin ["", "none", "minimal", "low", "medium", "high", "xhigh",
+                     "max"]:
+      result.error = %*{"error": "thinking must be none, minimal, low, medium, high, xhigh or max (empty clears)"}
+      return
+    ct.updateConversationHeader(sessionId, %*{"thinkingEffort": effort})
+    applied["thinkingEffort"] = %effort
+
+  # `ask` is persisted as "ask", not as "" (it used to be: every non-auto value
+  # collapsed to ""). With an instance default of auto the empty value cannot
+  # express the human's decision to gate THIS conversation — the load site
+  # reads a missing key as "no decision" and falls back to auto — so "switch
+  # this one back to asking" would silently do nothing. `""` still means
+  # silence, i.e. the instance default.
+  if args.hasKey("approvals"):
+    let mode = args{"approvals"}.getStr("").strip().toLowerAscii()
+    if mode notin ["", "ask", "auto"]:
+      result.error = %*{"error": "approvals must be ask or auto (empty clears)"}
+      return
+    ct.updateConversationHeader(sessionId, %*{"approvals": mode})
+    applied["approvals"] = %(if mode.len > 0: mode else: defaultApprovalMode())
+
+  if args.hasKey("limits"):
+    let raw = args{"limits"}
+    if raw.kind != JObject:
+      result.error = %*{"error": "limits must be an object of rounds/tokens/seconds/costUsd"}
+      return
+    var limitRounds = 0
+    var limitTokens = 0
+    var limitSeconds = 0
+    var limitCostMicros = 0
+    for key, fieldValue in raw:
+      if key notin ["rounds", "tokens", "seconds", "costUsd"]:
+        result.error = %*{"error": "unknown limit " & key &
+                          " (rounds, tokens, seconds, costUsd)"}
+        return
+      # costUsd is money: a float in USD (0.25), unlike the integer counts.
+      if key == "costUsd":
+        if fieldValue.kind notin {JNull, JInt, JFloat}:
+          result.error = %*{"error": "limit costUsd must be a positive number (USD)"}
+          return
+      elif fieldValue.kind != JNull and fieldValue.kind != JInt:
+        result.error = %*{"error": "limit " & key &
+                          " must be a positive integer"}
+        return
+    for dimension in ["rounds", "tokens", "seconds", "costUsd"]:
+      let wanted = raw{dimension}
+      if wanted == nil or wanted.kind == JNull: continue
+      if dimension == "costUsd":
+        # Stored in micro-dollars so the comparison against the ledger is an
+        # integer one: a float budget against a float ledger is how a limit
+        # either fires early or never.
+        let micros = int(round(wanted.getFloat(0) * 1_000_000.0))
+        if micros < 1 or micros > 100_000_000:
+          result.error = %*{"error": "limit costUsd must be between 0.000001 and 100"}
+          return
+        limitCostMicros = micros
+        continue
+      let value = wanted.getInt(0)
+      # Bounds keep a typo (/limit seconds=100000000) from parking a turn for
+      # weeks; the ceiling is generous, not protective.
+      let ceiling = case dimension
+        of "rounds": 200
+        of "seconds": 86_400
+        else: 10_000_000
+      if value < 1 or value > ceiling:
+        result.error = %*{"error": "limit " & dimension &
+          " must be between 1 and " & $ceiling}
+        return
+      case dimension
+      of "rounds": limitRounds = value
+      of "tokens": limitTokens = value
+      else: limitSeconds = value
+    ct.updateConversationHeader(sessionId,
+      %*{"limits": %*{"rounds": limitRounds, "tokens": limitTokens,
+                      "seconds": limitSeconds,
+                      "costUsd": (if limitCostMicros > 0:
+                                    %usd(limitCostMicros) else: newJNull())}})
+    applied["limits"] = %*{"rounds": limitRounds, "tokens": limitTokens,
+                           "seconds": limitSeconds,
+                           "costUsd": (if limitCostMicros > 0:
+                                         %usd(limitCostMicros)
+                                       else: newJNull())}
+
+  if args.hasKey("roots"):
+    let raw = args{"roots"}
+    if raw.kind != JObject:
+      result.error = %*{"error": "roots must be an object with add/remove arrays of paths"}
+      return
+    for key in raw.keys:
+      if key notin ["add", "remove"]:
+        result.error = %*{"error": "unknown roots field " & key & " (add, remove)"}
+        return
+    var roots = grantedRootsFor(ct, sessionId)
+    for key in ["add", "remove"]:
+      let list = raw{key}
+      if list == nil: continue
+      if list.kind != JArray:
+        result.error = %*{"error": "roots." & key & " must be an array of paths"}
+        return
+      for item in list:
+        if item.kind != JString or item.getStr().strip().len == 0:
+          result.error = %*{"error": "roots." & key &
+                            " entries must be nonempty path strings"}
+          return
+        let path = item.getStr().strip()
+        if path == "/":
+          result.error = %*{"error": "refusing to grant the filesystem root as a conversation root"}
+          return
+        if not path.isAbsolute():
+          result.error = %*{"error": "root must be absolute (got " & path &
+            ") — a relative path would depend on where the harness runs"}
+          return
+        # Normalize through the same helper the workspace set uses, so a grant
+        # and the fence it feeds cannot disagree about the spelling.
+        let norm = normalizeRoot(path)
+        if norm.len == 0 or not dirExists(norm):
+          result.error = %*{"error": "root is not an existing directory: " & path}
+          return
+        if norm == normalizeRoot(workspace):
+          result.error = %*{"error": "that path is already the primary workspace"}
+          return
+        if key == "add":
+          if norm notin roots: roots.add norm
+        else:
+          roots = roots.filterIt(it != norm)
+    let capped = roots[0 ..< min(roots.len, maxWorkspaceRoots - 1)]
+    if not ct.saveGrantedRoots(sessionId, workspace, capped):
+      result.error = %*{"error": "could not persist the root change; the conversation's roots are unchanged (is the store reachable?)"}
+      return
+    # Rebuild the cached workspace set so the NEXT dispatch (and the write
+    # fence inside it) sees the change without a runner restart. A turn already
+    # in flight keeps the set it started with, which is the documented
+    # between-calls guarantee — and is why this control is safe to serve
+    # mid-turn at all.
+    if ct.nested != nil: ct.nested.rootsKey = ""
+    ct.updateConversationHeader(sessionId, %*{"grantedRoots": capped})
+    applied["grantedRoots"] = %capped
+
+proc reconcileLiveControls*(ct: CoreTools, entry: var Session, sessionId: string) =
+  ## Re-read the live controls from their durable records at the END of a turn,
+  ## before the session object is written back.
+  ##
+  ## Two reasons this is not redundant:
+  ##   * a control applied while the turn was running (the mid-turn pump, or a
+  ##     second client on the same conversation) lives in the header, and the
+  ##     in-memory copy would otherwise overwrite it on writeback — the store
+  ##     must win, which is what the `grantedRoots` field docstring already
+  ##     claimed while the code did the opposite;
+  ##   * a model selection applied with dispatch denied could not resolve its
+  ##     provider pin; the turn is over now, so the half-pin is healed here
+  ##     rather than waiting for the next runner resume.
+  ##
+  ## Isolation, cwd and the sandbox policy are NOT re-read: they are refused
+  ## mid-turn precisely because a running turn owns them.
+  let header = loadConversationHeader(ct, sessionId)
+  entry.providerOverride = header{"providerOverride"}.getStr("")
+  entry.modelOverride = header{"modelOverride"}.getStr("")
+  entry.thinkingEffort = header{"thinkingEffort"}.getStr("")
+  let storedMode = header{"approvals"}.getStr("")
+  entry.approvalMode = if storedMode.len > 0: storedMode
+                       else: defaultApprovalMode()
+  let storedLimits = header{"limits"}
+  if storedLimits != nil and storedLimits.kind == JObject:
+    entry.limitRounds = storedLimits{"rounds"}.getInt(0)
+    entry.limitTokens = storedLimits{"tokens"}.getInt(0)
+    entry.limitSeconds = storedLimits{"seconds"}.getInt(0)
+    entry.limitCostMicros = 0
+    let storedCost = storedLimits{"costUsd"}
+    if storedCost != nil and storedCost.kind in {JInt, JFloat}:
+      entry.limitCostMicros =
+        int(round(storedCost.getFloat(0) * 1_000_000.0))
+  else:
+    entry.limitRounds = 0
+    entry.limitTokens = 0
+    entry.limitSeconds = 0
+    entry.limitCostMicros = 0
+  entry.grantedRoots = grantedRootsFor(ct, sessionId)
+  if ct.nested != nil: ct.nested.rootsKey = ""
+  if entry.providerOverride.len == 0 and entry.modelOverride.len > 0:
+    try:
+      let healed = ct.dispatchToolCall("llm_resolve",
+        %*{"model": entry.modelOverride}, 10_000)
+      let resolvedProvider = healed{"provider"}.getStr("").strip()
+      if resolvedProvider.len > 0:
+        entry.providerOverride = resolvedProvider
+        ct.updateConversationHeader(sessionId,
+          %*{"providerOverride": entry.providerOverride})
+    except CatchableError:
+      discard
+
+proc applyLiveControlsTo(ct: CoreTools, entry: var Session, sessionId: string,
+                         args: JsonNode, allowDispatch: bool): JsonNode =
+  ## Run `applyLiveControls` and copy its readback onto the in-memory session.
+  ## Returns nil on success, or the {"error": …} object to hand back to the
+  ## caller. An error leaves BOTH records untouched where it was raised: every
+  ## field is validated before it is persisted, and the readback is only
+  ## copied when the whole call succeeded.
+  var isChild = false
+  try:
+    let lineage = ct.storeGetItem("sessionmeta", sessionId).value
+    if lineage != nil and lineage.kind == JObject:
+      isChild = lineage{"parent"}.getStr("").len > 0
+  except CatchableError:
+    isChild = false
+  let outcome = applyLiveControls(ct, sessionId, entry.workspace, args,
+                                  allowDispatch, isChild)
+  if outcome.error != nil: return outcome.error
+  if not outcome.handled: return nil
+  let applied = outcome.applied
+  if applied.hasKey("providerOverride"):
+    entry.providerOverride = applied{"providerOverride"}.getStr("")
+  if applied.hasKey("modelOverride"):
+    entry.modelOverride = applied{"modelOverride"}.getStr("")
+  if applied.hasKey("thinkingEffort"):
+    entry.thinkingEffort = applied{"thinkingEffort"}.getStr("")
+  if applied.hasKey("approvals"):
+    entry.approvalMode = applied{"approvals"}.getStr("")
+  if applied.hasKey("limits"):
+    entry.limitRounds = applied{"limits"}{"rounds"}.getInt(0)
+    entry.limitTokens = applied{"limits"}{"tokens"}.getInt(0)
+    entry.limitSeconds = applied{"limits"}{"seconds"}.getInt(0)
+    entry.limitCostMicros = 0
+    let appliedCost = applied{"limits"}{"costUsd"}
+    if appliedCost != nil and appliedCost.kind in {JInt, JFloat}:
+      entry.limitCostMicros =
+        int(round(appliedCost.getFloat(0) * 1_000_000.0))
+  if applied.hasKey("grantedRoots"):
+    entry.grantedRoots = @[]
+    for r in applied{"grantedRoots"}:
+      entry.grantedRoots.add r.getStr("")
+
+proc serveLiveControlMidTurn*(ct: CoreTools, args: JsonNode,
+                              workspace: string): JsonNode =
+  ## Serve one `session` call that carries ONLY live controls, while a turn is
+  ## running (called from the runner's mid-turn pump instead of answering
+  ## `busy`). Returns nil when the call is not eligible — the caller then keeps
+  ## the existing refusal.
+  ##
+  ## Eligibility is deliberately strict: every argument must be a live control
+  ## (plus `sessionId`), and at least one must be present. That keeps a bare
+  ## `session {sessionId}` status read refused (it would re-enter the live
+  ## conversation's projection) and keeps `cwd`, `isolation`, `sandbox`,
+  ## `compact`, `export`, `invoke` and real turns refused.
+  if args == nil or args.kind != JObject: return nil
+  var live = false
+  for key, _ in args:
+    if key == "sessionId": continue
+    if key notin liveControlKeys: return nil
+    live = true
+  if not live: return nil
+  let sessionId = args{"sessionId"}.getStr("")
+  if sessionId.len == 0: return nil
+  # The workspace comes from the LIVE session, not the header: a conversation's
+  # first turn has no `cwd` in its header yet (the field is written only when
+  # the workspace was CHOSEN), and a grant must be normalized and compared
+  # against the tree the conversation is actually in. No live session means the
+  # caller is not this runner's conversation — keep the refusal.
+  if workspace.len == 0: return nil
+  var entry = Session(workspace: workspace)
+  let failure = applyLiveControlsTo(ct, entry, sessionId, args,
+                                    allowDispatch = false)
+  if failure != nil: return failure
+  # Echo what was applied, in the same field names the status readback uses,
+  # so a client can render the change without a second call — and state the
+  # boundary explicitly: the RUNNING turn cannot adopt it.
+  result = %*{
+    "ok": true, "sessionId": sessionId,
+    "applied": true,
+    "appliesTo": "next-turn",
+    "modelOverride": entry.modelOverride,
+    "providerOverride": entry.providerOverride,
+    "thinkingEffort": entry.thinkingEffort,
+    "approvals": entry.approvalMode,
+    "limits": %*{"rounds": entry.limitRounds, "tokens": entry.limitTokens,
+                 "seconds": entry.limitSeconds,
+                 "costUsd": (if entry.limitCostMicros > 0:
+                               %usd(entry.limitCostMicros)
+                             else: newJNull())},
+    "grantedRoots": %entry.grantedRoots,
+    "note": "the running turn keeps the settings it started with; this " &
+            "applies from your next turn on (a granted root applies from the " &
+            "next tool call)"}
+
 
 proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
                          sessions: var Table[string, Session],
@@ -5118,15 +6115,12 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
   # gate mode and soft turn limits. Both are mutable per conversation — unlike
   # the frozen job-scoping args below — and both are accepted on a call with no
   # content (a control call runs no inference).
-  let hasApprovals = args.kind == JObject and args.hasKey("approvals")
-  let hasLimits = args.kind == JObject and args.hasKey("limits")
   # Granted roots: the human widening this conversation's writable/readable
   # set. Accepted on a content-less control call like the others, and applied
   # between tool calls only. The value is an object {add, remove} of path
   # arrays; the whole list is validated and persisted before it takes effect,
   # and a persistence failure refuses the change rather than activating a live
   # policy that would not survive a restart.
-  let hasRoots = args.kind == JObject and args.hasKey("roots")
   # Per-conversation write scope (WORKTREES.md §4.5). Human-only, exactly like
   # `roots`: not in the `session` tool schema, so the model cannot widen or
   # narrow its own scope through the control channel. "worktree" narrows the
@@ -5157,26 +6151,39 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
     return %*{"error": "session needs sessionId"}
 
   var entry: Session
+  # A workspace directory can vanish under a live conversation (a removed
+  # worktree). Settle that FIRST, in both branches, so no later step has to
+  # reason about a workspace that cannot be entered: a conversation must never
+  # be wedged by a tree somebody deleted, least of all the one whose control
+  # calls are the only way to repair it.
+  # Did this call find the conversation's workspace directory gone? The header
+  # update further down must not record the fallback as a CHOICE: a client that
+  # was launched in the removed tree keeps sending that path as its `cwd`, and
+  # pinning whatever replaced it would lock the conversation again on the first
+  # turn after a recovery. The loss itself is parked in the header by
+  # recordLostWorkspace, so the next turn appends the notice whichever call
+  # settled it.
+  var recoveredWorkspace = false
   if sessions.hasKey(sessionId):
     entry = sessions[sessionId]
+    let before = entry.workspace
+    let wasDead = workspaceGone(before)
+    # The repin runs while a dead workspace is still the recorded one: that is
+    # what makes the request admissible at all (see repinWorkspace).
     if hasCwd:
-      let before = entry.workspace
-      let refusal = repinWorkspace(ct, sessionId, entry, args{"cwd"}.getStr(""), args)
+      let refusal = repinWorkspace(ct, sessionId, entry, args{"cwd"}.getStr(""))
       if refusal.len > 0: return %*{"error": refusal}
-      # A live conversation that MOVED must announce the new workspace, exactly
-      # as a freshly loaded one does below. Without this, components that key
-      # off workspace identity — repomap builds a map per workspace, lsp warms
-      # servers for the languages present — kept serving the tree the
-      # conversation had left: "the workspace is X but the repo map shown is
-      # from Y".
-      if entry.workspace != before:
-        try:
-          ct.nc.publish("ev.workspace.opened",
-            Envelope(v: 1, id: newId(), kind: ekEvent,
-                     payload: %*{"workspace": entry.workspace,
-                                 "conversationId": sessionId}).encode())
-        except CatchableError as e:
-          echo "core: WARNING workspace.opened publish failed: " & e.msg
+    # Anything still dead after the request falls back to the harness root.
+    if wasDead: recoveredWorkspace = true
+    discard recordLostWorkspace(ct, sessionId, entry)
+    # A live conversation that MOVED must announce the new workspace, exactly
+    # as a freshly loaded one does below. Without this, components that key
+    # off workspace identity — repomap builds a map per workspace, lsp warms
+    # servers for the languages present — kept serving the tree the
+    # conversation had left: "the workspace is X but the repo map shown is
+    # from Y". A workspace-loss fallback moves too and is announced here.
+    if entry.workspace != before:
+      announceWorkspace(ct, sessionId, entry.workspace)
   else:
     # The runner normally creates this at startup; keep the call idempotent
     # for direct/unit paths and load the persisted model selection from it.
@@ -5193,8 +6200,18 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
                          header{"cwd"}.getStr("")
                        else: args{"cwd"}.getStr("")
     let workspace = resolveWorkspace(ct.root, requestedCwd)
-    if not workspace.ok: return %*{"error": workspace.error}
-    entry.workspace = workspace.path
+    if workspace.ok:
+      entry.workspace = workspace.path
+    elif header{"cwd"}.getStr("").len > 0 and workspaceGone(requestedCwd):
+      # The conversation's OWN stored workspace is gone (a removed worktree).
+      # Keep it as the recorded workspace for the repin below, which is the one
+      # request that must not be refused for being immutable, and fall back
+      # after it. A path the CALLER supplied is not this conversation's corpse,
+      # so a bad one fails here (a typo is not a workspace).
+      entry.workspace = requestedCwd
+    else:
+      return %*{"error": workspace.error}
+    let arrivedFromDead = workspaceGone(entry.workspace)
     # An explicit cwd on this call is a repin request even when the conversation
     # is being loaded here for the first time: the ordinary shape for a client
     # that just opened an old conversation is exactly this branch (no turn has
@@ -5202,19 +6219,15 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
     # no-op on every freshly-opened conversation. The same rule decides it as in
     # the loaded branch (see repinWorkspace), including the refusal.
     if args{"cwd"}.getStr("").strip().len > 0:
-      let refusal = repinWorkspace(ct, sessionId, entry, args{"cwd"}.getStr(""), args)
+      let refusal = repinWorkspace(ct, sessionId, entry, args{"cwd"}.getStr(""))
       if refusal.len > 0: return %*{"error": refusal}
+    if arrivedFromDead: recoveredWorkspace = true
+    discard recordLostWorkspace(ct, sessionId, entry)
     # Announce the workspace (any directory — a conversation workspace need
     # not be a git repo) so components can pre-warm against it; e.g. the lsp
     # component starts servers for the languages present at bootstrap, not
     # mid-turn. Fire-and-forget: warmup failures must never fail discovery.
-    try:
-      ct.nc.publish("ev.workspace.opened",
-        Envelope(v: 1, id: newId(), kind: ekEvent,
-                 payload: %*{"workspace": entry.workspace,
-                             "conversationId": sessionId}).encode())
-    except CatchableError as e:
-      echo "core: WARNING workspace.opened publish failed: " & e.msg
+    announceWorkspace(ct, sessionId, entry.workspace)
     var sp = header{"systemPrompt"}.getStr("")
     if sp.len == 0:
       sp = args{"systemPrompt"}.getStr("")
@@ -5245,8 +6258,9 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
       # that later opened that conversation ran in the wrong tree with no way
       # back. `cwdPinned` is the record of the choice; without it a conversation
       # stays repinnable (see workspaceChosen).
-      if args{"cwd"}.getStr("").strip().len > 0 or
-          header{"cwdPinned"}.getBool(false):
+      if not recoveredWorkspace and
+          (args{"cwd"}.getStr("").strip().len > 0 or
+           header{"cwdPinned"}.getBool(false)):
         headerUpdate["cwd"] = %entry.workspace
         headerUpdate["cwdPinned"] = %true
       if personaName.len > 0:
@@ -5361,6 +6375,12 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
       entry.limitRounds = storedLimits{"rounds"}.getInt(0)
       entry.limitTokens = storedLimits{"tokens"}.getInt(0)
       entry.limitSeconds = storedLimits{"seconds"}.getInt(0)
+      # Stored as a float (USD) and converted once, so the comparison against
+      # the micro-dollar ledger stays integral.
+      if storedLimits{"costUsd"} != nil and
+          storedLimits{"costUsd"}.kind in {JInt, JFloat}:
+        entry.limitCostMicros =
+          int(round(storedLimits{"costUsd"}.getFloat(0) * 1_000_000.0))
     # --- unattended task policy (docs/FLEET.md §5, slice F2) ----------------
     # An opted-in call carries `task: {profile, tools, roots?, maxRounds,
     # maxCalls, maxTokens, workspace?}`: the requesting human's grant. The
@@ -5703,7 +6723,11 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
     # `stored`/`storedNodes` are 1:1 and canonical-only at this point (the
     # system and checkpoint nodes are added to the ledger below), which is why
     # the repair happens BEFORE the ledger is assembled.
-    let healed = healToolPairing(sessionId, stored, storedNodes)
+    # Surviving dispatch records (kind toolintent, issue #143): evidence of
+    # which calls left the harness before the crash. They sharpen the
+    # synthesized result's wording, and the repair names them in the ledger.
+    let intents = ct.loadToolIntents(sessionId)
+    let healed = healToolPairing(sessionId, stored, storedNodes, intents)
     # Canonical ids the repair removed from the projection. A committed
     # projection's `prunes` may still name one of them (§6.3 prune replay):
     # that is dead weight like a trim-dropped ref, not drift, and refusing it
@@ -5718,6 +6742,25 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
       echo "core: tool-pair repair for " & sessionId & ": " &
            $healed.added & " synthesized result(s), " & $healed.dropped &
            " unpaired tool message(s) dropped from the request"
+    # The records have done their job. A record is deleted once its call id is
+    # ANSWERED in the projection this load built or was REPORTED in the ledger
+    # above (the model has then been told) — otherwise the NEXT load would
+    # blame the same call twice and the kind would grow with history. A record
+    # belonging to a turn this load cannot see (a live turn in another
+    # process, a wave still in flight) is left alone: deleting it would erase
+    # the only evidence if that turn's result is what gets lost.
+    if intents.len > 0:
+      var accounted = initHashSet[string]()
+      for m in stored:
+        if m{"role"}.getStr("") == "tool":
+          accounted.incl m{"tool_call_id"}.getStr("")
+      for e in healed.entries:
+        if e{"action"}.getStr("") == "synthesized":
+          accounted.incl e{"callId"}.getStr("")
+      var ids: seq[string] = @[]
+      for callId, _ in intents:
+        if callId in accounted: ids.add(callId)
+      ct.clearToolIntentIds(sessionId, ids)
     for m in stored: entry.messages.add(m)
     # Image attachments: rebuild the provider projection from the refs. The
     # rule is greedy-newest within the budget and a pure function of the
@@ -5736,6 +6779,12 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
       promptTokens: pt, contextUsed: used, ctxSize: cs,
       cachePrompt: header{"cachePrompt"}.getInt(0),
       cacheRead: header{"cacheRead"}.getInt(0),
+      # Cumulative spend survives a restart the same way the cache counters do
+      # (issue #82). Recovered from the HEADER, not re-derived from messages: a
+      # re-derivation would disagree with the per-turn frames whenever a model
+      # had no price at the time.
+      costMicroUsd: header{"costMicroUsd"}.getInt(0),
+      costUnpriced: header{"costUnpriced"}.getBool(false),
       compactFailures: compactFailures,
       compactReason: compactReason,
       generation: (if projection != nil:
@@ -5894,37 +6943,19 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
   # harness-global active provider happened to be later: another UI's
   # provider switch silently sent the model to a provider that may not serve
   # it, while the conversation still displayed the old provider.
-  if args.kind == JObject and args.hasKey("provider"):
-    entry.providerOverride = args{"provider"}.getStr("").strip()
-    ct.updateConversationHeader(sessionId,
-      %*{"providerOverride": entry.providerOverride})
-  if args.kind == JObject and args.hasKey("model"):
-    entry.modelOverride = args{"model"}.getStr("").strip()
-    if entry.modelOverride.len > 0 and entry.providerOverride.len == 0:
-      # Pin the provider the model resolves under, atomically with the model
-      # below. A resolution failure is not fatal to the selection (the turn
-      # will surface it), but it must not fabricate a pin either.
-      try:
-        var pinArgs = %*{"model": entry.modelOverride}
-        let pinned = ct.dispatchToolCall("llm_resolve", pinArgs, 10_000)
-        let resolvedProvider = pinned{"provider"}.getStr("").strip()
-        if resolvedProvider.len > 0:
-          entry.providerOverride = resolvedProvider
-      except CatchableError:
-        discard
-    ct.updateConversationHeader(sessionId, %*{
-      "providerOverride": entry.providerOverride,
-      "modelOverride": entry.modelOverride})
-  if args.kind == JObject and args.hasKey("thinking"):
-    entry.thinkingEffort = args{"thinking"}.getStr("").strip()
-    if entry.thinkingEffort notin ["", "none", "minimal", "low", "medium",
-                                   "high", "xhigh", "max"]:
-      return %*{"error": "thinking must be none, minimal, low, medium, high, xhigh or max (empty clears)"}
-    ct.updateConversationHeader(sessionId,
-      %*{"thinkingEffort": entry.thinkingEffort})
-  # Isolation is a scope, so it is decided BEFORE the turn's dispatch context
-  # is built and never mid-turn: a turn already running keeps the set it
-  # started with, the documented between-calls guarantee (same rule as roots).
+  # Model, provider, thinking, approvals, limits, roots and the title are the
+  # LIVE controls: one implementation, shared with the runner's mid-turn pump
+  # (docs/research/CONTROL-MIDTURN.md). A turn that follows this call reads
+  # them when it starts, so applying them here and applying them while a turn
+  # runs are the same operation with the same promise.
+  block:
+    let failure = applyLiveControlsTo(ct, entry, sessionId, args,
+                                      allowDispatch = true)
+    if failure != nil: return failure
+  # Isolation is NOT a live control: it is a scope, decided BEFORE the turn's
+  # dispatch context is built and never mid-turn. A turn already running keeps
+  # the set it started with (the documented between-calls guarantee), and the
+  # mid-turn pump keeps refusing it because it moves a write-claim boundary.
   if hasIsolation:
     let mode = args{"isolation"}.getStr("").strip().toLowerAscii()
     if mode notin ["", "shared", "worktree"]:
@@ -5953,71 +6984,10 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
       # change without a runner restart (the key is what the cache compares).
       ct.nested.rootsKey = ""
     ct.updateConversationHeader(sessionId, %*{"isolation": mode})
-
-  # Conversation controls: presence of the key means set (an empty `approvals`
-  # clears to ask, an all-zero `limits` object clears all three). They apply
-  # from the NEXT turn on and are persisted before the turn runs, so a crash
-  # mid-turn cannot lose a human's choice.
-  #
-  # `ask` is persisted as "ask", not as "" (it used to be: every non-auto
-  # value collapsed to ""). With an instance default of auto the empty value
-  # cannot express the human's decision to gate THIS conversation — the load
-  # site reads a missing key as "no decision" and falls back to auto — so the
-  # temporary "switch this one back to asking" would silently do nothing.
-  # Clearing (`""`) still means silence, i.e. back to the instance default.
-  if hasApprovals:
-    let mode = args{"approvals"}.getStr("").strip().toLowerAscii()
-    if mode notin ["", "ask", "auto"]:
-      return %*{"error": "approvals must be ask or auto (empty clears)"}
-    entry.approvalMode = if mode.len > 0: mode else: defaultApprovalMode()
-    # Persist the DECISION, not the effective mode: "" is silence (the
-    # instance default applies now and may change later), while "ask"/"auto"
-    # are pinned choices. Writing the effective value would weld today's
-    # default into the header of every conversation that ever cleared it.
-    ct.updateConversationHeader(sessionId, %*{"approvals": mode})
-  if hasRoots:
-    let raw = args{"roots"}
-    if raw.kind != JObject:
-      return %*{"error": "roots must be an object with add/remove arrays of paths"}
-    for key in raw.keys:
-      if key notin ["add", "remove"]:
-        return %*{"error": "unknown roots field " & key & " (add, remove)"}
-    let workspace = entry.workspace
-    var roots = grantedRootsFor(ct, sessionId)
-    for key in ["add", "remove"]:
-      let list = raw{key}
-      if list == nil: continue
-      if list.kind != JArray:
-        return %*{"error": "roots." & key & " must be an array of paths"}
-      for item in list:
-        if item.kind != JString or item.getStr().strip().len == 0:
-          return %*{"error": "roots." & key & " entries must be nonempty path strings"}
-        let path = item.getStr().strip()
-        if path == "/":
-          return %*{"error": "refusing to grant the filesystem root as a conversation root"}
-        if not path.isAbsolute():
-          return %*{"error": "root must be absolute (got " & path & ") — a relative path would depend on where the harness runs"}
-        # Normalize through the same helper the workspace set uses, so a grant
-        # and the fence it feeds cannot disagree about the spelling.
-        let norm = normalizeRoot(path)
-        if norm.len == 0 or not dirExists(norm):
-          return %*{"error": "root is not an existing directory: " & path}
-        if norm == normalizeRoot(workspace):
-          return %*{"error": "that path is already the primary workspace"}
-        if key == "add":
-          if norm notin roots: roots.add norm
-        else:
-          roots = roots.filterIt(it != norm)
-    let capped = roots[0 ..< min(roots.len, maxWorkspaceRoots - 1)]
-    if not ct.saveGrantedRoots(sessionId, workspace, capped):
-      return %*{"error": "could not persist the root change; the conversation's roots are unchanged (is the store reachable?)"}
-    # Rebuild the cached workspace set so the NEXT dispatch (and the write
-    # fence inside it) sees the change without a runner restart. A turn already
-    # in flight keeps the set it started with, which is the documented
-    # between-calls guarantee.
-    if ct.nested != nil: ct.nested.rootsKey = ""
-    entry.grantedRoots = capped
-    ct.updateConversationHeader(sessionId, %*{"grantedRoots": capped})
+  # Approvals, limits and roots were applied above by applyLiveControlsTo (one
+  # copy of the policy, shared with the mid-turn pump). The blocks that used to
+  # live here duplicated exactly those rules; nothing else in this region
+  # depended on them.
   if hasSandbox:
     # stage A: persist the human's decision, enforce nothing yet.
     #
@@ -6116,47 +7086,6 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
     if ct.nested != nil: ct.nested.sandboxKey = ""
     ct.updateConversationHeader(sessionId, %*{
       "sandbox": %*{"enabled": policy.enabled, "rev": saved.rev}})
-  if hasLimits:
-    let raw = args{"limits"}
-    if raw.kind != JObject:
-      return %*{"error": "limits must be an object of rounds/tokens/seconds"}
-    for key, fieldValue in raw:
-      if key notin ["rounds", "tokens", "seconds"]:
-        return %*{"error": "unknown limit " & key &
-                            " (rounds, tokens, seconds)"}
-      if fieldValue.kind != JNull and fieldValue.kind != JInt:
-        return %*{"error": "limit " & key & " must be a positive integer"}
-    var limitRounds = 0
-    var limitTokens = 0
-    var limitSeconds = 0
-    for dimension in ["rounds", "tokens", "seconds"]:
-      let wanted = raw{dimension}
-      if wanted == nil or wanted.kind == JNull: continue
-      let value = wanted.getInt(0)
-      # Bounds keep a typo (/limit seconds=100000000) from parking a turn for
-      # weeks; the ceiling is generous, not protective.
-      let ceiling = case dimension
-        of "rounds": 200
-        of "seconds": 86_400
-        else: 10_000_000
-      if value < 1 or value > ceiling:
-        return %*{"error": "limit " & dimension & " must be between 1 and " &
-                            $ceiling}
-      case dimension
-      of "rounds": limitRounds = value
-      of "tokens": limitTokens = value
-      else: limitSeconds = value
-    entry.limitRounds = limitRounds
-    entry.limitTokens = limitTokens
-    entry.limitSeconds = limitSeconds
-    ct.updateConversationHeader(sessionId,
-      %*{"limits": %*{"rounds": limitRounds, "tokens": limitTokens,
-                      "seconds": limitSeconds}})
-  if hasTitle:
-    var title = args{"title"}.getStr("").strip()
-    if title.len > 0:
-      ct.updateConversationHeader(sessionId, %*{"title": shortTitle(title)})
-
   proc onEvent(kind: string, data: JsonNode) {.closure.} =
     let env = Envelope(v: 1, id: newId(), kind: ekEvent, payload: data)
     ct.nc.publish("ev.session." & sanitizeSessionId(sessionId) & "." & kind,
@@ -6389,6 +7318,11 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
         ct.approval.session = sessionId
         ct.approval.approvalMode = entry.approvalMode
       ct.nested.isolation = entry.isolationScope
+      # A client invoke is a FRESH human interaction, not a retry inside a
+      # model turn: last turn's denial memo must not suppress its prompt (a
+      # human pressing the control expects to be asked). t_controls asserts
+      # exactly that — "client invoke: approval still required after stop".
+      clearApprovalDenials()
       defer:
         if ct.approval != nil: ct.approval.approvalMode = previousMode
         ct.nested.isolation = previousIsolation
@@ -6409,7 +7343,10 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
                     else: "shared"),
       "grantedRoots": entry.grantedRoots,
       "limits": %*{"rounds": entry.limitRounds, "tokens": entry.limitTokens,
-                     "seconds": entry.limitSeconds},
+                     "seconds": entry.limitSeconds,
+                     "costUsd": (if entry.limitCostMicros > 0:
+                                   %usd(entry.limitCostMicros)
+                                 else: newJNull())},
       "cwd": entry.workspace,
       # Whether that cwd is a decision or the harness-root default: a client
       # can say so beside the workspace row (and know that `session {cwd}` will
@@ -6435,9 +7372,22 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
     # forbids, and "availability is never enforcement" is the rule 0.6.0 opens
     # with.
     block:
-      var sandboxJson = encodeSandboxPolicy(entry.sandboxState)
+      # The EFFECTIVE policy, which is what the seams actually act on: a
+      # conversation's own workspace is always inside its own policy
+      # (`ensureWorkspace`), so a readback after a workspace move names the
+      # tree the tools will accept rather than only the persisted roots.
+      var effective = entry.sandboxState
+      if effective.enabled: effective.ensureWorkspace(entry.workspace)
+      var sandboxJson = encodeSandboxPolicy(effective)
       sandboxJson["enforced"] = %false
       sandboxJson["state"] = %"configured"
+      # Which halves act on it (issue #91 item 3): the in-process file tools
+      # and the policy-driven shell guard enforce; the rest of the component
+      # surface does not yet. `enforced` above stays the whole-conversation
+      # answer, which is still no.
+      sandboxJson["seams"] = %*{
+        "filesystem": (if effective.enabled: "enforced" else: "off"),
+        "shell": (if effective.enabled: "enforced" else: "off")}
       sandboxJson["rev"] = %ct.loadSandboxPolicy(sessionId, entry.workspace).rev
       status["sandbox"] = sandboxJson
     try:
@@ -6586,6 +7536,37 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
     else:
       %*{"role": "user", "content": turnContent}
   let failuresBeforeTurn = entry.persister.persistenceFailures
+  # A workspace that died under this conversation is appended to the transcript
+  # as the FIRST thing in the turn that follows its recovery, so the model reads
+  # its own relocation instead of discovering it through a failing tool. History
+  # only — the frozen prefix (system prompt + tool schemas) is untouched, so a
+  # recovery costs no prompt-cache rebuild.
+  #
+  # Read from the HEADER, not from this call's local flag: a control call (a
+  # status readback, a `/workspace` repin) can be what settles the loss, and
+  # that call runs no turn. recordLostWorkspace parks the fact there, so the
+  # notice lands on the next turn whichever call repaired the workspace, exactly
+  # once.
+  block:
+    var pending: JsonNode = nil
+    try:
+      pending = loadConversationHeader(ct, sessionId){"workspaceLost"}
+    except CatchableError:
+      pending = nil
+    if pending != nil and pending.kind == JObject:
+      let lostPath = pending{"lost"}.getStr("")
+      if lostPath.len > 0 and lostPath != entry.workspace:
+        let before = entry.persister.persistenceFailures
+        appendWorkspaceRecovery(entry.persister, entry.messages, lostPath,
+                                entry.workspace, onEvent)
+        if entry.persister.persistenceFailures == before:
+          # Cleared by writing null, which readers treat as "nothing pending" —
+          # leaving it set would append the same relocation again on the next
+          # turn, and a second notice reads as a second move.
+          try:
+            ct.updateConversationHeader(sessionId, %*{"workspaceLost": nil})
+          except CatchableError as e:
+            echo "core: WARNING cannot clear the workspace-loss marker: " & e.msg
   try:
     ctxAppend(entry.persister, entry.messages, userMsg)
   except TranscriptWriteError as e:
@@ -6624,6 +7605,13 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
       ct.approval.approvalMode = ""
       ct.approval.taskPolicy = nil
 
+  # Publish the session into the runner's table BEFORE the turn runs, not
+  # only at its end. Two readers depend on it while the turn is live, and both
+  # would otherwise have to guess: the mid-turn pump (which validates a root
+  # grant against the workspace the conversation is actually in) and any later
+  # readback that must not reopen the projection. The end-of-turn write below
+  # remains authoritative — it is the one that reconciles the live controls.
+  sessions[sessionId] = entry
   var turnError = ""
   var turnAcct: TurnAccounting
   var reply = ""
@@ -6633,6 +7621,7 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
                     entry.thinkingEffort, turnContent, entry.workspace,
                     entry.maxRounds, entry.maxCalls, entry.maxTokens,
                     entry.limitRounds, entry.limitTokens, entry.limitSeconds,
+                    entry.limitCostMicros,
                     entry.allowlist, turnError)
   except TranscriptWriteError as e:
     turnError = e.msg
@@ -6705,6 +7694,13 @@ proc handleSessionCall*(ct: CoreTools, inputArgs: JsonNode,
     except CatchableError as e:
       echo "core: WARNING completion receipt not confirmed: " & e.msg
   if entry.persister.persistenceFailures == failuresBeforeTurn:
+    # The store wins for the LIVE controls (docs/research/CONTROL-MIDTURN.md):
+    # a control applied while this turn was running — the runner's mid-turn
+    # pump, or a second client — lives in the header, and writing back the copy
+    # the turn started with would silently undo it. Healing a half-pin (a model
+    # selected while dispatch was denied) also happens here, now that the turn
+    # is over.
+    reconcileLiveControls(ct, entry, sessionId)
     sessions[sessionId] = entry
   else:
     sessions.del(sessionId) # rebuild and repair the durable tail next time
@@ -6921,7 +7917,7 @@ proc pumpCoreCalls*(ct: CoreTools, sub: ptr natsSubscription) =
           "session_prepare", "sandbox_inherit",
           "session_info", "activity_list", "prompt_preview",
           "context_status", "doctor", "admission_get",
-          "conversation_delete", "toolset", "profile":
+          "conversation_delete", "toolset", "profile", "core_config":
         let r = ct.handleCoreTool(env.tool, env.args)
         if r{"error"} != nil:
           raise newException(ValueError, r{"error"}.getStr("core tool error"))

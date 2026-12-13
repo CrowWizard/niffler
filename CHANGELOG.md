@@ -6,6 +6,344 @@ aims for [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-11
+
+Niffler 0.7.0 makes autonomous work easier to trust and easier to steer. A
+subagent's completion claim is checked against the host's durable receipts, a
+conversation can carry a durable objective that compaction cites instead of
+paraphrasing, and a crash in the middle of a tool call leaves evidence of what
+may already have happened. The conversation's sandbox policy now reaches the
+file tools as well as the shell.
+
+Alongside that, live conversation controls work while a turn is running,
+every model response can be priced from the catalog with an optional
+per-turn spend ceiling, and a settlement notice is retired only after its
+transcript append commits.
+
+### Changed
+
+- **Conversation controls no longer need a stopped turn.** Model, provider,
+  thinking effort, approvals, limits, roots and the title used to answer
+  `busy` mid-turn, so switching model or granting a root meant stopping the
+  work. Core now serves exactly those calls from the runner's mid-turn pump
+  (one implementation, `applyLiveControls`, shared with the normal path and
+  written against the conversation header), reporting
+  `appliesTo: "next-turn"` because a running turn keeps the settings it
+  started with; a granted root applies from the next tool call, which the
+  write fence already recomputes per dispatch. Real turns, `invoke`,
+  `compact`, `export`, `cwd`, `isolation` and `sandbox` still refuse with
+  `busy`. The live controls are now re-read from the store at the end of a
+  turn, so a control applied while the turn was running cannot be undone by
+  the turn's writeback. See docs/research/CONTROL-MIDTURN.md.
+
+### Fixed
+
+- **A settlement notice can no longer be lost by a publish the runner never
+  folded.** The `agent` component marked a notice delivered when it published
+  to the parent's steer channel, and the pull drain marked it delivered when it
+  *read* it — both before the transcript append. A runner that died, or a turn
+  cut off between publish and append, left the notice retired and absent from
+  history. Both lanes now only read the durable record and carry its
+  `noticeId`; the runner folds each settlement at most once (deduplicated
+  against the projection and canonical history) and sends
+  `agent_notices {ack}` only after the append committed, so `ackedAt` is the
+  delivery truth. `agent_notices` is a pure read (`peek` is a compatibility
+  no-op). Contracts: `tests/t_agentnotice.nim` (section 4b pins the exact
+  published-but-unfolded state) and `tests/t_agentwake.nim` (the mid-turn lane
+  acks only after its append).
+
+### Added
+
+- `make doctor-build` checks build prerequisites without compiling anything.
+  `make doctor-runtime` checks shipped, installed-plugin and persisted spawn
+  executables, names missing files and suggests repairs. A stopped or foreign
+  harness leaves registry health unknown rather than reporting it healthy.
+- **Per-turn cost accounting and a soft spend budget** (issue #82). Every model
+  in the resolved catalog already carried `cost.input`/`cost.output`/
+  `cost.cache_read` and nothing read them, so a user watching a long autonomous
+  run could see rounds and tokens but not whether a turn cost $0.02 or $2 — and
+  had no way to stop a runaway loop on spend. Each response is now costed
+  against the price of **the model that actually answered** (a provider fallback
+  is costed as what ran), with cache reads billed at `cache_read` rather than
+  `input` (a cached prompt token is a different product, and billing it as input
+  overstates a cache-friendly harness by the whole point of prompt caching). The
+  turn's cost rides the **same frame as the token counters it derives from**,
+  and the cumulative total persists in the conversation header as exact
+  micro-dollars — a float ledger drifts over a long conversation and then
+  disagrees with the per-turn frames. An unpriced model reports `usd: null`
+  plus a reason and a **sticky** unpriced flag on the conversation, never
+  `$0.00`, which would be indistinguishable from a genuinely free model; the
+  total is then unknown rather than wrong. `session_info` exposes it to `cli`,
+  the SPA and `niffler-tui`, and `/limit {costUsd: N}` adds a per-turn soft
+  budget beside rounds/tokens/seconds using the existing approval transport.
+  Cost is append-only history plus header runtime state — never a contributor to
+  the frozen request prefix.
+
+- **A subagent's completion claim is now checked against what the host actually
+  observed** (issue #151). A child settled with prose and nothing verified it:
+  "ran the suite, all green" or "wrote docs/WIRE.md" was believed whether or not
+  the harness ever saw that command or that write. Two halves close that. Core
+  now records a durable **receipt** per settled write-effect or command call
+  (kind `toolreceipt`) holding only what a reviewer needs — the tool, its
+  normalized path or the command's leading token, the outcome — never the raw
+  arguments; unlike the `toolintent` window marker it is KEPT, because it
+  answers "did this child really run that?" after the transcript has been
+  summarized away. The `agent` component then judges the claim against those
+  receipts before the parent sees it, and the order is the contract: adjudicated
+  verdict first, then the child's prose. Verdicts are `corroborated` /
+  `contradicted` / `unverified`, and `false_completions` counts the claims a
+  receipt refuted.
+  Three rules, each because the opposite would be worse than saying nothing: a
+  verdict **downgrades and never raises a status** (so a stranded turn is
+  impossible on the settlement path); uncovered means **unverified, never
+  verified**; and a child **cannot corroborate itself** — a path its own frozen
+  tool surface could not have written makes a claim unverified *by
+  construction*, because "contradicted" would be an accusation the host cannot
+  make. A receipt class that is EMPTY cannot refute anything either (the write
+  is best-effort), which is why absence reports "cannot be checked". A
+  prose-only or advisory child settles byte-for-byte as before.
+
+- **A durable objective record, so compaction cites the goal instead of
+  paraphrasing it** (issue #52). A checkpoint is a model's summary of history;
+  summarize a summary three times and each pass is faithful to the previous
+  summary rather than to the original request, so the objective drifts — and
+  nothing could detect it, because there was no authoritative copy. The `goal`
+  component now owns one record per conversation (`kind: goal`,
+  `<convId>:current` plus an append-only revision history) holding the
+  objective in the user's words, its constraints, its acceptance criteria and
+  its status. The record is **declared, never inferred**: the model proposes it
+  through `goal_set`/`goal_update`, a human corrects it — and a model may NOT
+  overwrite a record a human corrected, which is the rule that makes a
+  correction survive. Compare-and-set applies to every writer.
+  It enters a conversation as **appended history** (a `role: user` message with
+  a revision/digest marker), never as a change to the frozen prefix, so a goal
+  revision costs no prompt-cache rebuild. After a compaction or trim the record
+  is re-stated **verbatim**, and the compactor is handed the objective to copy
+  into the checkpoint's own field — so a summary can report progress against the
+  goal without ever restating it. Also useful without compaction: `trimTurns`
+  drops whole user requests today. Optional by design — a missing `goal`
+  component costs the mechanism, never a turn.
+
+- **A conversation's sandbox policy now governs the file tools, not just
+  `bash`** (issue #91 item 3). `read`, `edit`, `write`, `replace_across`,
+  `undo_last_edit`, `grep` and `files` declare `x-harness.sandbox`, so dispatch
+  hands them the same snapshot the shell guard gets, and each decides at the one
+  place where it opens or creates a file (`sdk/niffler/fsgate.nim`): a path must
+  resolve inside the policy's read roots to be read and its write roots to be
+  written (the two are never conflated), `denyPatterns` hide an exact basename
+  anywhere inside them, an unreadable policy refuses everything rather than
+  falling open, and a policy that is off — or a direct bus call with no
+  conversation — behaves exactly as before. `grep`/`files` additionally refuse a
+  search root outside the roots and filter returned lines, since a traversal can
+  reach files no argument names. Refusals read `[E_SANDBOX] …` and name the
+  policy, so the model reports a decision instead of retrying variants.
+- **A policy's read-only roots reach the shell guard.** `session {sandbox:
+  {addRead: [...]}}` used to make a guarded `bash` call REFUSE (the launcher had
+  no read-only vocabulary), so an approval meant to widen reads disabled the
+  tool. The launcher now takes `--ro-allow`, a read bind that never becomes a
+  writable one; a read-only root overlapping a writable root still refuses,
+  because the writable bind would shadow it.
+- **The sandbox readback names which halves enforce it.** `session` status keeps
+  `enforced: false` for the conversation as a whole and adds
+  `seams: {filesystem, shell}`, so a reader is not left concluding that reads are
+  unconfined when they are not. Other readers (`git`, `lsp`, `repomap`, MCP
+  servers, the builder) keep their existing reach until each declares the
+  extension; this is the tools' own reach, not a kernel boundary.
+- **A tool call is now durably recorded as ATTEMPTED** (issue #143), which makes
+  a crashed turn's transcript truthful instead of merely valid. The runner
+  writes one `toolintent` record per dispatched call immediately before the
+  request is published and deletes it when the result lands, so a conversation
+  resumed after a runner died mid-dispatch can distinguish the two cases it
+  previously had to blur: the call ran and only its result was lost, or it never
+  started. The load-time tool-pair repair reads those records and says so (`THIS
+  CALL WAS DISPATCHED and may already have taken effect`) instead of warning
+  generically — and stays honest in the other direction: an absent record means
+  *no evidence survived*, because that write is best-effort and a store that
+  refused it must never fail a working turn, so absence is reported as "most
+  likely never started", never as proof. `context_status` reports surviving
+  records as `dispatchIntents`.
+- **`x-harness.replay` declares whether a call may be issued twice.** `"safe"`
+  is the only value that means anything (absent, unknown, or an unregistered
+  tool is `never`). It answers a question `effect` and `derivable` deliberately
+  do not: *after a crash, may the model re-issue this call?* The synthesized
+  result for a lost call reports that tool's own answer, so a lost `read` is
+  described as harmless to repeat while a lost `edit` or `plugin_install` is
+  not. `read`, `grep`, `files` and core's read-only tools declare it; every
+  mutation is left undeclared, which is the pessimistic default.
+- **`skill_load` and `skill_resource` remember what a conversation already
+  loaded.** Delivery is recorded as one store document per (conversation,
+  delivered text) — kind `skill-load`, id `<session>:<skill name>` for a body
+  and `<session>:<skill name>:<resource path>` for a resource, holding the
+  delivered text's digest — and a repeat with byte-identical content answers
+  `{alreadyLoaded: true, text: "[already loaded] …"}` with the metadata
+  (resources list, skill fields, path) instead of a second copy of the text.
+  Both tools therefore carry `x-harness.sessionId`; `force: true` re-delivers
+  anyway, for a conversation whose copy a compaction step has since elided.
+  The comparison is of content, not of name, so a skill or resource edited or
+  re-installed since is served fresh; a store failure reads as "never
+  delivered" and never fails the call. `skill_list` and `skill_resources`
+  report that same fact up front as `loaded: true` per entry (one store list
+  per catalogue, 300 ms budget, unmarked when the store cannot answer), so the
+  model can skip a load it would only be refused anyway. This is the same
+  `edit-seen` shape (per-conversation document, digest, safe-failure direction)
+  applied to the progressive-disclosure pulls, and the records are swept by
+  `conversation_delete` with the rest of the conversation.
+
+### Changed
+
+- **The manual and WIRE now record the `doctor` tool's declared 240 s transport
+  budget.** The self-test fan-out is sequential with a per-component timeout, so
+  a quick pass can legitimately exceed the 10 s control-plane norm and a deep
+  pass (where `lsp` boots every configured language server) runs for minutes.
+  `doctor` declares `x-harness.timeoutMs: 240000`, published as
+  `toolTimeouts.doctor`, so a client awaiting the call directly waits for the
+  pass instead of applying the control-plane norm and reporting a false
+  `context deadline exceeded`.
+- **The manual and the bundled `niffler-harness` skill now point at the
+  installed plugin clone, not a development checkout.** `var/plugins/<pkg>@<ref>`
+  is a real git clone and the source its `var/bin/` binary was built from, so it
+  is what to read when reasoning about a plugin's behaviour; `docs/MANUAL.md`
+  and the skill now say so and give the two checks that settle drift against a
+  dev clone (`git log -1` in the installed clone, `git log --oneline
+  origin/main..HEAD` in the dev clone). The skill also records that
+  `"interactive": true` packages are built but never spawned, so a source change
+  takes effect only after a reinstall and a human restart.
+- **The website's architecture diagram and stock inventory now match the
+  shipped component set.** The diagram and front-page inventory still depicted
+  the pre-`goal` set and omitted `memory`; both are now drawn and listed, and
+  the totals are corrected to 29 stock components and 32 component processes
+  (34 including `nats` and `core`), matching `manifest.yaml`. The stock-boot
+  ratio and the en/zh/zh-TW copy now read "+25 above minimal".
+- **The required Nim version is now 2.4.2**, the toolchain this release's gate
+  and CI exercised (2.2.12 was the last required). A contributor on 2.2.x now
+  gets a `nimble` error instead of a toolchain that builds but is no longer what
+  the gate runs. The install path matches: `make install-nim`,
+  `scripts/check-nim-toolchain.sh`, the bench container image and the eval VM
+  script all install and accept 2.4.2, so `make setup` no longer fetches a
+  compiler the project then rejects.
+- **The website's benchmark comparison shows the measured 0.6.0 row.** Two
+  full31 first-party DeepSeek V4 Flash lanes (low effort, one round, `jobs 1`)
+  both passed 31/31 and average to 14.4 s per task, 6.8 turns, $0.0037 per task
+  and a 91% cache hit rate, replacing the 0.4.0 figures; the other harnesses'
+  rows remain the Oct 2026 campaign and the caption now says so. Reports:
+  `bench/reports/full31-direct-low-niffler-0.6.0{,-run2}-report.*`.
+- **The website's Synthetic-lane table now carries a re-measured 0.6.0 row.**
+  The Niffler row in the second (Synthetic `syn-deepseek-v41`) gateway table was
+  still the 0.4.0 measurement from 29 Oct 2026. It is now a 0.6.0 run of the same
+  lane: 31/31 at 27.1 s per task, 6.8 turns, 8.0 tool calls and $0.0145 per task
+  (83% cache hit), replacing 29.5 s and $0.0134. Six cells (t26–t31) invalidated
+  mid-run by a DNS outage (`lookup api.synthetic.new: no such host`) were re-run
+  on a healthy network before the set was merged, and the caption now says this
+  row alone was re-measured while the other rows remain the Oct campaign.
+  Report: `bench/reports/full31-syn-ds41-niffler-0.6.0-report.*`.
+- **The website's front page is shorter and its claims corrected.** Feature
+  cards are one- or two-sentence claims, benchmark methodology and caveats moved
+  into expandable sections, the install badge now reads Nim 2.4.2+, and the
+  gateway table is labelled the Synthetic lane (`syn-deepseek-v41`) with its
+  0.4.0 row attributed to the 29 Oct 2026 run. The hero screenshot now shows a
+  0.6-era session (1600 px, palettized, same URL). All copy is synced across
+  en/zh/zh-TW.
+
+### Fixed
+
+- Switching between debug and optimized builds no longer wipes installed
+  plugin binaries. `make clean` preserves them too. Bootstrap builds once
+  before installing the TUI and wrappers, and `make setup` leaves optional
+  Node installation to `make install-node` or bootstrap’s opt-in prompt.
+- **Bootstrap's TUI install now waits for plugin readiness and asks before
+  trusting a fresh clone.** On a new checkout the harness boot that installs the
+  TUI plugin refuses to start until the checkout is trusted, so bootstrap asks
+  (`[y/N]`) instead of failing mid-install; it skips the prompt when `NIF_TRUST`
+  is already set, and without a terminal it refuses and names the override.
+  `scripts/install.sh` waits for the plugin catalog with `cli wait plugins 1`
+  rather than a bare `catalog` call, passes `NIF_ROOT` to every CLI call so each
+  addresses the intended home, and stops if the boot process exited; its failure
+  hints now point at `make stop` and an untrusted home.
+- Worktree and subagent forks retain completed turns after an interrupted
+  tool call instead of silently stopping at the old turn. Peer fork receipts
+  report skipped records; the original transcript is unchanged.
+- **The bench rig can start a fresh harness again.** A never-run
+  `niffler-root` has no store and no logs, so the boot trust gate correctly
+  started only the bootstrap set and every cell died at readiness with
+  `catalog components unavailable`. The adapter now sets `NIF_TRUST=always` on
+  the env that spawns core, for the disposable root it creates and deletes.
+  The measured 0.6.0 full31 lanes are committed under `bench/reports/`.
+- **`t_autostart`'s bus-stop check no longer times the machine.** Core's own
+  teardown is ~0.65 s, but nats-server's shutdown drain stretches from ~0.2 s
+  idle to ~6 s under load, so a 5 s bound failed a core that had stopped
+  correctly. The bound is now 15 s and still fails if the bus never stops.
+- **`doctor` declares the transport budget its self-test fan-out needs.** The
+  fan-out is sequential (core serves one call at a time) with a 10 s
+  per-component cap (120 s with `deep`), so a quick pass can exceed the 10 s
+  control-plane norm a client applies when it awaits the call directly.
+  Doctor declared no `x-harness.timeoutMs`, so `/doctor` reported
+  "core.doctor: context deadline exceeded" while core was still collecting
+  self tests. It now declares 240 s, published as `toolTimeouts.doctor`; the
+  per-component bounds are unchanged.
+- **A cancelled turn no longer hides the rest of a transcript from forks.**
+  A turn whose calls were all cancelled ends without the closing
+  assistant-without-tool_calls record, so the block it opened never closes and
+  the next turn hit a boundary reset that pointed at a user record the scan had
+  already passed — skipping that turn's opening user message and every record
+  after it. One such turn made the remainder of a conversation unforkable
+  (`agent_fork` refused with "nothing to fork", and `/worktree add --fork`
+  abandoned the tree it had created). At a turn boundary with no call
+  outstanding the scan now resumes at the last user record seen since the
+  block opened, keeping every earlier block's span; with a call still
+  outstanding the reset is unchanged.
+
+### Removed
+
+- **The plugins component's five slash commands** (`/plugins`,
+  `/plugins-search`, `/plugins-install`, `/plugins-update`,
+  `/plugins-remove`). They pre-dated an interactive surface: each handed a
+  command line to one tool, so search, pick, confirm, update and remove were
+  the human's to type. niffler-tui's built-in `/plugin` picker does all of it
+  over the same tools, and keeping both did not shadow the duplicate — a UI
+  command shadows a registered one only on an IDENTICAL name (docs/WIRE.md),
+  so `/plugins` and `/plugin` were listed side by side. The five TOOLS stay
+  registered (`plugin_installed`, `plugin_search`, `plugin_install`,
+  `plugin_update`, `plugin_remove`): the picker calls them, `cli install`
+  drives them directly, and `invoke` reaches them from any other UI. Reverting
+  is one block in `components/plugins/main.nim`; `t_plugins` now pins both
+  halves — the commands gone, the tools present.
+
+- **`/skills`'s declaration**, for the same reason: niffler-tui hosts it as a
+  built-in, and a declaration of an identical name is shadowed silently
+  (docs/WIRE.md). `/skills-install` and `/skills-remove` stay — they add a
+  command line with a required argument and Tab completion that no built-in
+  provides. `/doctor`'s declaration goes too; its client-facing facts are on
+  the tool (`x-harness.timeoutMs`, the description).
+
+The rule this settles is now pinned rather than remembered. **A client's
+built-in may name a tool of a component Niffler ships (or `core`, or nothing),
+never an external plugin's** — a plugin is installed and removed by a human, so
+its surface must come and go with it, which is what declaring it achieves and
+what a compiled-in handler defeats. `niffler-tui`'s `tui/builtin_owner_test.go`
+enforces it (verified by injecting a `/synthetic-probe` builtin bound to
+`synthetic.synthetic_chat`, which it rejects). The remaining gap — interactive
+surfaces (pickers, forms, tables) cannot be declared at all, because the
+command model is "command line → text result" — is specified but not shipped:
+[docs/research/UI-DECLARATION.md](docs/research/UI-DECLARATION.md) proposes a
+pure-data `x-harness.ui` hint so a plugin like `synthetic` can declare its own
+UI instead of a client hardcoding it.
+
+## [0.6.0] — 2026-11-24
+
+A conversation became harder to waste and harder to wedge. A denied approval
+no longer burns the turn that produced it, a conversation whose workspace
+`directory` was deleted repairs itself instead of becoming unreachable, a
+turn that stops making progress ends `stuck` instead of spending the round
+budget, a tool call to a component that dies fails in ~2 s instead of stalling,
+and a lost tool result reports an unknown outcome rather than inviting a retry
+of a write that may already have landed.
+
+Beside that, two more knobs moved out of the environment and into declared
+settings: core now owns a `core` domain (the knobs core itself enforces) and
+`heartbeat` owns its own, both keeping the `NIF_*` spellings as the migration
+fallback. Memory's own settings finally speak the config owner protocol, so a
+`config_patch memory` is no longer accepted and ignored.
+
 - Memory gains opt-in provider-backed semantic search/query recall, revision-checked
   derived vectors and text fallback. SQLite filters instance and literal idPrefix
   before exact cosine top-k. Subagent remember/forget writes now refuse.
@@ -77,7 +415,41 @@ OS-level sandboxing; see [Worktrees](docs/MANUAL.md#worktrees) and
 
 ### Added
 
-- **A foreign harness home no longer runs checkout code unasked.** Cloning a
+- **Core now owns a declared `core` settings domain.** `config` routes an owner
+  request to `svc.<owner>.call` and core answers `svc.core.call`, so
+  `owner: "core"` was always possible — nobody had wired the owner tool, and the
+  consequence was three undocumented variables (`NIF_ATTACH_BUDGET`,
+  `NIF_EMPTY_REPLY_RETRIES`, `NIF_STUB_DERIVABLE`) that an operator could only
+  discover by reading core's source. `config_patch core` now sets `attachBudget`,
+  `emptyReplyRetries` and `stubDerivable` with schema validation,
+  compare-and-set revisions and `next turn` application timing; the env spellings
+  stay as the migration fallback, so an existing deployment is unchanged.
+  Contract: `tests/t_core_config.nim`.
+- **The optional `heartbeat` component owns a declared `heartbeat` config
+  domain** (`enabled`, `tickMs`, `maxPerDay`) like its siblings, instead of
+  enforcing three env-only variables. `NIF_HEARTBEAT*` stays as the migration
+  fallback. Disabling keeps every record intact: it is a pause, not a delete.
+- **A command run inside a turn knows its own provenance.** `bash` exports
+  `NIF_SESSION_ID`, `NIF_MODEL`, `NIF_PROVIDER` and `NIF_REASONING_LEVEL` from
+  the runner's resolved turn identity, so a script can report what drove it or
+  call back into the harness without a model-authored session id. Values the
+  turn did not resolve are absent rather than empty, and a direct
+  `cli call bash ...` gets none — it is not inside a turn.
+- **The TypeScript SDK re-attaches after a bus outage, closing the last SDK
+  gap.** A connection unhealthy past `NIF_RECONNECT_GRACE_S` makes it
+  re-resolve the bus (so a harness restarted on a new port is found), redial,
+  rebuild every subscription and re-publish `reg.publish` without a process
+  restart; `onReattached` is the hook for components that defer their own
+  announce. Previously a TS component stayed alive and deaf, invisible to the
+  catalog, until it was killed by hand.
+- **A looping turn now ends `stuck` instead of burning the round budget.**
+  Core tracks dispatch fingerprints — tool, canonicalized arguments and a
+  **digest of the result** — and when `NIF_STUCK_REPEATS` (default 4)
+  identical dispatches occur it steers once, then ends the turn `stuck`,
+  naming the call and the repeat count. The result digest is what makes it
+  safe: a poll whose answer changes, or a re-read of a changed file, is
+  progress however repetitive the call looks, and a dispatch that died is not
+  a repeat. `budget-exhausted` remains for genuine spend caps.- **A foreign harness home no longer runs checkout code unasked.** Cloning a
   repo and opening it with any UI used to autostart that manifest's components
   and restore its persisted spawn records before any tool call — the same
   execution `plugin_install` and `mcp_add` already gate. Boot now consults
@@ -209,6 +581,59 @@ OS-level sandboxing; see [Worktrees](docs/MANUAL.md#worktrees) and
   names DeepSeek Harness and Droid.
 
 ### Fixed
+
+- **A denied approval no longer costs a turn.** When `bash` (or any gated tool)
+  needed approval and the prompt went unanswered, the model retried — and each
+  retry waited out another full approval timeout (300 s) before failing the same
+  way. Measured on four audit subagents: every one burned its entire tool-call
+  budget on repeat denials and returned no findings, and the reported outcome
+  (`budget-exhausted`) named the wrong cause. The gate now memoizes a denial for
+  the rest of the turn, so a repeat refuses in milliseconds with an explicit
+  "already denied in this turn" message; the memo clears at every turn start and
+  before a client `invoke`, which is still asked. A denial deliberately does NOT
+  end the turn — it stays an ordinary tool error. Proven end to end by
+  `tests/t_approval_breaker.nim`: six denials complete in 1.9 s (measured) where six
+  timeouts cost 30 minutes.
+- **`agent_wait`, `agent_status`, `agent_stop`, `agent_notices` and
+  `agent_list` no longer take a write lease on the workspace.** None of them
+  writes a filesystem path, but a tool that declares no `x-harness.writes` is
+  treated as an opaque writer and claims the conversation workspace root. A
+  parent that waited on its own children therefore leased the very tree their
+  `bash` needed, and the children failed with `[E_WRITE_BUSY] … is being modified
+  by conversation <the parent>` — a self-inflicted deadlock that looked like tool
+  trouble. All five now declare `writes: {"none": true}`.
+- **A conversation whose workspace directory was deleted is recoverable.** A
+  merged branch's worktree removed with `git_worktree {op: rm}` (or `/worktree
+  rm`) left the conversation permanently wedged: every call answered `session
+  turn: cwd is not a directory: …`, and the control calls that would have
+  repointed it — `/workspace`, even `/worktree` — failed the same way, so there
+  was no way out from inside the session. The stored `cwd` is now re-resolved
+  against an existing-directory requirement before anything else happens, and a
+  dead workspace falls back to the harness root, recorded as **unchosen**
+  (`cwdPinned: false`, so it is repinnable again), announcing `ev.workspace.opened`
+  and appending a `workspace-lost` notice to the transcript so the model reads why
+  its earlier paths stopped resolving (history only — the frozen prefix is
+  untouched, so no cache rebuild). Worktree `isolation` is reset to `shared` at
+  the same time, because a fence that confines writes to a deleted tree is the
+  same stale fact as the dead path. An explicit `cwd` from a dead workspace is
+  accepted whatever the turn count says, while an explicit path that simply does
+  not exist is still refused, and `session_info` reports
+  `workspace {root, missing: true, fallback}`. Covered by `tests/t_core.nim` and
+  `tests/t_roots.nim`.
+- **A component that dies mid-call fails its call in ~2 s instead of stalling
+  the turn.** The dispatch wait loop now compares the live pid set against the
+  one it could have reached, and answers `[component-exited]` naming the
+  component, saying the conversation is intact and that a retry works once it
+  re-registers. Only a reap counts: a slow-but-registered component keeps its
+  full cap, a replica group with a survivor is never failed, and a process that
+  died and was **restarted** counts as dead for that call — a new process never
+  received the old request.
+- **A spawned nats-server is supervised.** If the bus core owns dies, core
+  respawns it on the same client port and rewrites `var/nats-url`,
+  `var/nats-monitor-url` and `var/nats-pid`, so children re-attach instead of
+  staying deaf; three failed attempts end core with a legible non-zero exit.
+  An attached or remote bus is never touched, and shutdown never resurrects
+  one on purpose.
 
 - A tool result lost with its runner no longer tells the model to "re-run it".
   The dispatch may already have taken effect, so the synthesized result now

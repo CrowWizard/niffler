@@ -1,6 +1,6 @@
 # Package
 
-version       = "0.5.0"
+version       = "0.7.0"
 author        = "Göran Krampe"
 description   = "Niffler — minimal self-extending agent harness (NATS + processes)"
 license       = "MIT"
@@ -10,7 +10,7 @@ bin           = @[]
 # yaml for the bootstrap manifest, natsnim (pure Nim, no libnats) for the
 # bus.
 
-requires "nim >= 2.2.12"
+requires "nim >= 2.4.2"
 requires "yaml"
 requires "htmlparser"
 requires "checksums"

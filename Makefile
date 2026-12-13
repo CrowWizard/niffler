@@ -58,10 +58,9 @@ GO_SRCS  = $(filter-out %_test.go,$(wildcard components/$(1)/*.go)) components/$
 # for development and CI. `make release` rebuilds into var/bin with
 # -d:release (optimized) for benching and production; `make build` swaps
 # the debug binaries back. Go components are unaffected (I/O-bound).
-# make tracks timestamps, not build modes — a mode flip is stamped in
-# var/bin/.mode and wipes var/bin so nothing stale survives the switch.
+# A mode switch makes shipped Nim targets stale, not unrelated binaries.
 NIMFLAGS ?=
-MODE := var/bin/.mode
+MODE := var/bin/.build-flags
 
 # A Wails-based desktop UI lives outside this repository (gokr/niffler-ui) as
 # an experimental side project: unmaintained right now, not built, installed or
@@ -110,6 +109,7 @@ SQLITE_VEC_INC = shim="$${TMPDIR:-/tmp}/niffler-sqlite-inc"; mkdir -p "$$shim"; 
         test-models test-embed-chain test-provider test-observe test-logfile test-hooks test-core test-discover test-cli test-jev test-von \
         test-systemprompt test-grep test-git test-edit test-expert test-mcp test-uireg test-heartbeat test-fleet-admission test-taskpolicy test-codingartifact test-server-lifecycle test-fleet \
         test-retry-unit test-ctx-accounting test-context-status test-compaction \
+        test-arbitration test-approval-breaker test-core-config \
         test-toolpair-unit test-toolpair-heal test-dotenv test-dotenv-ts \
         test-autostart test-smoke smoke clean gotest \
         install uninstall install-tui \
@@ -117,7 +117,7 @@ SQLITE_VEC_INC = shim="$${TMPDIR:-/tmp}/niffler-sqlite-inc"; mkdir -p "$$shim"; 
         install-node install-native-deps install-nim-deps check-nim-deps \
         install-tools install-lsp install-jev von-up von-down
 
-.PHONY: help-tests help-advanced build-release stop stop-all test-go
+.PHONY: help-tests help-advanced build-release release stop stop-all test-go
 
 help:
 	@echo 'Niffler — everyday commands (default: build)'
@@ -127,8 +127,8 @@ help:
 	@echo '  build-release   Optimized local binaries; NOT a tag or GitHub release'
 	@echo '  install         Build + PATH wrappers; optionally install the TUI'
 	@echo '  uninstall       Remove PATH wrappers; keep data and installed plugins'
-	@echo '  clean           Delete ONLY var/bin/, var/nimcache/, nimcache/'
-	@echo '                  Store, benchmarks, logs, plugins and var/build/ survive'
+	@echo '  clean           Remove shipped build/test artifacts and compiler caches'
+	@echo '                  Plugin binaries, store, benchmarks, logs and var/build/ survive'
 	@echo ''
 	@echo 'Run and inspect'
 	@echo '  run             Build + interactive admin shell (not the chat UI)'
@@ -139,7 +139,9 @@ help:
 	@echo '  test            Full gate: bus contracts + Go/vet + benchmark and fleet unit tests'
 	@echo '  test-clean      Isolated regression test for data-safe cleanup'
 	@echo '  setup           Install platform prerequisites (may use sudo/network)'
-	@echo '  doctor          Report prerequisite availability'
+	@echo '  doctor          Report prerequisites and optional capabilities'
+	@echo '  doctor-build    Check build prerequisites (no binaries required)'
+	@echo '  doctor-runtime  Check shipped and registered executables (live registry)'
 	@echo ''
 	@echo 'More: make help-tests | make help-advanced'
 	@echo 'Compatibility aliases remain available: all, release, down-here, gotest.'
@@ -175,7 +177,7 @@ help-advanced:
 	@echo '  install-sandbox-profile / uninstall-sandbox-profile'
 	@echo '                       Optional AppArmor configuration for bubblewrap'
 	@echo '  install-go / install-nim / install-node / install-native-deps / install-nim-deps'
-	@echo '                       Individual prerequisite installers used by setup'
+	@echo '                       Individual installers; Node is opt-in (not in setup)'
 	@echo '  von-up / von-down    Persist/remove supervised Von launcher (live harness needed)'
 	@echo ''
 	@echo 'Disruptive operations — not cleanup'
@@ -362,6 +364,9 @@ var/bin/recall: components/recall/main.nim $(SDK_NIM) $(NIM_CONF) | var/bin
 var/bin/memory: components/memory/main.nim $(SDK_NIM) $(NIM_CONF) | var/bin
 	$(BUILD_WRAP) nim c --hints:off $(NIMFLAGS) --path:sdk -o:$@ components/memory/main.nim
 
+var/bin/goal: components/goal/main.nim $(SDK_NIM) $(NIM_CONF) | var/bin
+	$(BUILD_WRAP) nim c --hints:off $(NIMFLAGS) --path:sdk -o:$@ components/goal/main.nim
+
 var/bin/compaction: components/compaction/main.nim $(SDK_NIM) $(NIM_CONF) | var/bin
 	$(BUILD_WRAP) nim c --hints:off $(NIMFLAGS) --path:sdk -o:$@ components/compaction/main.nim
 
@@ -440,32 +445,48 @@ check-nim-deps:
 		exit 1; \
 	fi
 
-components:
-	$(BUILD_LOCK) env NIF_LOCK_HELD=1 $(MAKE) --no-print-directory components-inner
-
-components-inner: check-nim-deps var/bin/niffler var/bin/session var/bin/store-sqlite var/bin/store-tidb var/bin/bash \
+SHIPPED_BINS := var/bin/niffler var/bin/session var/bin/store-sqlite var/bin/store-tidb var/bin/bash \
 	var/bin/niffler-sandbox \
 	var/bin/edit var/bin/locks var/bin/lsp var/bin/repomap var/bin/processes var/bin/heartbeat var/bin/fleet var/bin/grep var/bin/git \
 	var/bin/builder var/bin/plugins var/bin/config var/bin/skills var/bin/fetch var/bin/jev var/bin/von var/bin/local-embed \
 	var/bin/observe var/bin/logfile var/bin/console \
 	var/bin/cli var/bin/llm-openai var/bin/models var/bin/provider var/bin/llm \
 	var/bin/agent var/bin/expert var/bin/fabric var/bin/fabric-exec var/bin/systemprompt \
-	var/bin/recall var/bin/memory var/bin/compaction \
+	var/bin/recall var/bin/memory var/bin/goal var/bin/compaction \
 	var/bin/hooks var/bin/nats-server \
 	var/bin/mcp var/bin/mcp-bridge
 
-build:
-	@mkdir -p var/bin; if [ "$$(cat $(MODE) 2>/dev/null)" = "release" ]; then \
-		echo debug > $(MODE); rm -f var/bin/*; \
-		echo "release binaries detected — wiped var/bin for a debug rebuild"; fi
-	@$(MAKE) --no-print-directory components
+GO_BINS := $(addprefix var/bin/,store-sqlite store-tidb llm-openai models provider llm nats-server mcp mcp-bridge)
+$(filter-out $(GO_BINS),$(SHIPPED_BINS)): $(MODE)
+
+# Check effective flags on every build, but preserve the stamp mtime when
+# they match. The lock covers both the stamp and the entire build. Run the
+# stamp before the inner make so it sees the new mtime on its first stat.
+.PHONY: build-flags
+build-flags: | var/bin
+	@set -e; printf '%s\n' "$$NIMFLAGS" > $(MODE).tmp; \
+	if cmp -s $(MODE).tmp $(MODE); then rm -f $(MODE).tmp; \
+	else mv -f $(MODE).tmp $(MODE); fi
+
+# Direct binary targets also work in a new checkout.
+$(MODE): | var/bin
+	$(BUILD_WRAP) $(MAKE) --no-print-directory build-flags
+
+export NIMFLAGS
+components:
+	$(BUILD_LOCK) env NIF_LOCK_HELD=1 $(MAKE) --no-print-directory build-with-flags
+
+.PHONY: build-with-flags
+build-with-flags: build-flags
+	@$(MAKE) --no-print-directory components-inner
+
+components-inner: check-nim-deps $(SHIPPED_BINS)
+
+build: components
 
 release:
-	@mkdir -p var/bin; if [ "$$(cat $(MODE) 2>/dev/null)" != "release" ]; then \
-		echo release > $(MODE); rm -f var/bin/*; \
-		echo "debug binaries detected — wiped var/bin for a release rebuild"; fi
-	$(BUILD_LOCK) env NIF_LOCK_HELD=1 $(MAKE) --no-print-directory NIMFLAGS=-d:release components-inner
-	@echo "release binaries in var/bin (-d:release) — 'make build' swaps debug back"
+	@$(MAKE) --no-print-directory components NIMFLAGS=-d:release
+	@echo "Optimized binaries in var/bin; 'make build' restores debug binaries."
 
 # CLI/terminal integration: niffler-prefixed symlinks + the on-demand
 # niffler-tui wrapper in a user bin dir (see scripts/install.sh — never
@@ -562,13 +583,19 @@ TEST_BINS := $(patsubst tests/%.nim,var/bin/test_%,$(TEST_NIM))
 # them per sandbox started a dozen concurrent `nim c` runs per pooled gate and
 # those died under load without any compiler output (issue #108, deterministic
 # in CI). Not part of `build` — they are fixtures, not shipped components.
-FIXTURE_BINS := var/bin/fixture-skills-baked var/bin/fixture-fleet-fault-store var/bin/ctxtest var/bin/ctxsink var/bin/fixture-mock-llm var/bin/fixture-compaction var/bin/fixture-mcp-server var/bin/fixture-slow-lsp var/bin/fixture-image-tool var/bin/fixture-embed-source
+FIXTURE_BINS := var/bin/fixture-skills-baked var/bin/fixture-fleet-fault-store var/bin/ctxtest var/bin/ctxsink var/bin/fixture-mock-llm var/bin/fixture-compaction var/bin/fixture-mcp-server var/bin/fixture-slow-lsp var/bin/fixture-image-tool var/bin/fixture-embed-source var/bin/fixture-component-death
 
 var/bin/fixture-embed-source: tests/fixtures/embed_source.nim $(SDK_NIM) $(NIM_CONF) | var/bin
 	$(BUILD_WRAP) nim c --hints:off $(NIMFLAGS) --path:sdk -o:$@ tests/fixtures/embed_source.nim
 
 var/bin/fixture-fleet-fault-store: tests/fixtures/fleet_fault_store.nim $(SDK_NIM) $(NIM_CONF) | var/bin
 	$(BUILD_WRAP) nim c --hints:off $(NIMFLAGS) --path:sdk -o:$@ tests/fixtures/fleet_fault_store.nim
+
+# Issue #116: a component whose tool blocks forever, so a test can SIGKILL it
+# with the call in flight and check that the caller fails fast instead of
+# waiting out the tool cap.
+var/bin/fixture-component-death: tests/fixtures/component_death.nim $(SDK_NIM) $(NIM_CONF) | var/bin
+	$(BUILD_WRAP) nim c --hints:off $(NIMFLAGS) --path:sdk -o:$@ tests/fixtures/component_death.nim
 
 var/bin/fixture-skills-baked: components/skills/main.nim $(wildcard skills/*/SKILL.md) $(SDK_NIM) $(NIM_CONF) | var/bin
 	$(BUILD_WRAP) nim c --hints:off $(NIMFLAGS) --path:sdk -d:skillsBundledDir=$(ROOT)/var/no-bundled-fixture-tree -o:$@ components/skills/main.nim
@@ -804,7 +831,31 @@ test-locks:   build var/bin/test_t_locks   ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(R
 test-sandbox: build var/bin/test_t_sandbox var/bin/niffler-sandbox
 	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_sandbox
 	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" NIF_SANDBOX_ALLOW_DEGRADED=1 ./var/bin/test_t_sandbox
+# Filesystem-tool confinement (issue #91 item 3): the pure reach-gate decision
+# plus the real edit/grep components refusing what the policy excludes.
+# Per-turn cost accounting and the soft spend budget (issue #82): the catalog
+# prices every model already carried, and nothing read them.
+test-cost: build var/bin/test_t_costmeter_unit var/bin/test_t_cost var/bin/fixture-mock-llm var/bin/models
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_costmeter_unit
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_cost
+# Host-adjudicated completion claims (issue #151): a subagent's citations are
+# checked against the receipts the host kept, and unverifiable ones are
+# DOWNGRADED (never a status change) with false_completions counted.
+test-evidence: build var/bin/test_t_evidence_unit var/bin/test_t_evidence var/bin/agent var/bin/fixture-mock-llm
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_evidence_unit
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_evidence
+# The durable objective record (issue #52): the record survives compaction by
+# being CITED, not paraphrased.
+test-goal: build var/bin/test_t_goal_record_unit var/bin/test_t_goal var/bin/goal var/bin/compaction var/bin/fixture-mock-llm var/bin/fixture-compaction
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_goal_record_unit
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_goal
+test-fsgate: build var/bin/test_t_fsgate_unit
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_fsgate_unit
+test-fstools: build var/bin/test_t_sandbox_fstools var/bin/edit var/bin/grep var/bin/store-sqlite
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_sandbox_fstools
 test-arbitration: build var/bin/test_t_arbitration ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_arbitration
+test-approval-breaker: build var/bin/test_t_approval_breaker ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_approval_breaker
+test-core-config: build var/bin/test_t_core_config ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_core_config
 test-edit-lsp-slow: build var/bin/test_t_edit_lsp_slow var/bin/fixture-slow-lsp ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_edit_lsp_slow
 test-vars:    build var/bin/test_t_vars    ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_vars
 test-lsp:     build var/bin/test_t_lsp     ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_lsp
@@ -817,17 +868,28 @@ test-heartbeat: build var/bin/ctxtest var/bin/test_t_heartbeat ; $(TEST_LOCK) en
 test-processes: build var/bin/test_t_processes ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_processes
 test-expert:  build var/bin/test_t_expert  ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_expert
 test-parallel: build var/bin/test_t_parallel ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_parallel
+test-component-death: build var/bin/test_t_component_death var/bin/fixture-component-death ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_component_death
+test-buslife: build var/bin/test_t_buslife ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_buslife
+test-provenance: build var/bin/test_t_provenance ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_provenance
+test-stuck: build var/bin/test_t_stuck ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_stuck
 test-smoke:   build var/bin/test_smoke     ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_smoke
 test-autostart: build var/bin/test_t_autostart ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_autostart
 test-fabric: build var/bin/test_t_fabric var/bin/test_t_fabric_frames var/bin/test_t_fabric_cancel ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_fabric_frames && env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" python3 tests/t_fabric_native.py && env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_fabric && env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_fabric_cancel
 test-nested: build var/bin/test_t_nested var/bin/test_t_schema_validation ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_schema_validation && env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_nested
 test-approval: build var/bin/test_t_approval_manifest ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_approval_manifest
-test-controls: build var/bin/test_t_controls ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_controls
+# The prebuilt mock is a dependency, not a side effect: the test copies it
+# into each probe sandbox instead of compiling it per probe (the load failure
+# FIXTURE_BINS exists to prevent).
+test-controls: build var/bin/test_t_controls var/bin/fixture-mock-llm ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_controls
 test-retry-unit: build var/bin/test_t_retry_unit ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_retry_unit
 test-ctx-accounting: build var/bin/test_t_ctx_accounting ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_ctx_accounting
 test-context-status: build var/bin/test_t_context_status ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_context_status
 test-context-drains: build var/bin/test_t_context_drains ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_context_drains
 test-toolpair-unit: build var/bin/test_t_toolpair_unit ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_toolpair_unit
+# Durable tool dispatch records (issue #143): a turn killed mid-dispatch leaves
+# evidence that the call was issued, and the repaired request says so.
+test-toolintent: build var/bin/test_t_toolintent var/bin/cli var/bin/fixture-mock-llm
+	$(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_toolintent
 test-toolpair-heal: build var/bin/test_t_toolpair_heal ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_toolpair_heal
 test-compaction: build var/bin/test_t_compaction ; $(TEST_LOCK) env "NIF_REPO_ROOT=$(ROOT)" "NIF_ROOT=$(ROOT)" ./var/bin/test_t_compaction
 # §8.7 conformance runner: suite run proves the shipped component; point
@@ -867,7 +929,7 @@ recover: build
 # Explicit build-output allowlist: never remove var/ itself. Preserve the
 # store (including WAL/SHM/lock files), runtime state and var/build sources.
 clean:
-	$(BUILD_LOCK) rm -rf var/bin var/nimcache nimcache
+	$(BUILD_LOCK) bash -ec 'rm -f -- $(SHIPPED_BINS) $(TEST_BINS) $(FIXTURE_BINS) var/bin/smoke $(MODE) $(MODE).tmp var/bin/.mode; rm -rf -- var/nimcache nimcache'
 
 # ---------------------------------------------------------------------------
 # prerequisites
@@ -876,7 +938,7 @@ clean:
 # and Clang must exist before Nimble builds Futhark and BitBarrel.
 setup:
 	@set -e; for target in install-native-deps install-nim install-nim-deps \
-		install-go install-tools-rg $(if $(filter 1,$(NIF_SERVER)),,install-node); do \
+		install-go install-tools-rg; do \
 		$(MAKE) --no-print-directory $$target; \
 	done
 	@echo "setup done — verify with 'make doctor', then 'make'"
@@ -888,6 +950,25 @@ define check_tool
 		echo "  $(1): MISSING — run 'make $(2)'"; \
 	fi
 endef
+
+.PHONY: doctor-build doctor-runtime
+doctor-build:
+	@bash scripts/check-nim-toolchain.sh
+	@command -v nimble >/dev/null || { echo "nimble missing — run 'make install-nim'"; exit 1; }
+	@command -v go >/dev/null || { echo "Go missing — run 'make install-go'"; exit 1; }
+	@$(MAKE) --no-print-directory check-nim-deps
+
+doctor-runtime:
+	@status=0; for bin in $(SHIPPED_BINS); do \
+		if [ ! -f "$$bin" ] || [ ! -x "$$bin" ]; then \
+			echo "  MISSING or not executable: $$bin — run 'make build'"; status=1; \
+		fi; \
+	done; \
+	if [ -x var/bin/cli ]; then \
+		NIF_ROOT="$(ROOT)" ./var/bin/cli doctor-runtime || status=1; \
+	else \
+		echo '  Registered plugin and spawn binaries: UNKNOWN — CLI unavailable'; status=1; \
+	fi; exit $$status
 
 doctor:
 	@echo "Prerequisites:"
@@ -1055,7 +1136,7 @@ install-native-deps:
 install-nim:
 	@if ! command -v nim >/dev/null 2>&1; then \
 		echo "Installing Nim via choosenim (~/.nimble/bin) ..."; \
-		set -o pipefail; curl -sSf https://nim-lang.org/choosenim/init.sh | sh -s -- -y 2.2.12; \
+		set -o pipefail; curl -sSf https://nim-lang.org/choosenim/init.sh | sh -s -- -y 2.4.2; \
 	fi
 	@bash scripts/check-nim-toolchain.sh
 

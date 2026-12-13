@@ -99,6 +99,29 @@ proc main() =
   defer: stopProcess(compProc)
   check("skills registers", waitRegistered(nc, "skills"))
 
+  # The load ledger records deliveries as STORE documents (kind skill-load,
+  # one per (conversation, delivered text)), so a store runs here from the
+  # start: a skill_load that finds no store still works (it reads as "never
+  # delivered"), but every such call would first wait out the lookup's timeout,
+  # which would turn this suite into a pile of two-second stalls.
+  let storeBin = repoRoot / "var" / "bin" / "store-sqlite"
+  if not fileExists(storeBin):
+    fail(storeBin & " missing — run `make build` first")
+    quit(1)
+  let sProc = startComponent(storeBin, url, root = root)
+  defer:
+    if sProc.running():
+      sProc.terminate()
+      sleep(200)
+    sProc.close()
+  var storeUp = false
+  for _ in 0 ..< 50:
+    if not call(nc, "store", "list", %*{"kind": "probe"}, 2000).hasKey("error"):
+      storeUp = true
+      break
+    sleep(100)
+  check("store answers before the first skill load", storeUp)
+
   # --- discovery -----------------------------------------------------------
   let l = call(nc, "skills", "skill_list", %*{})
   check("skill_list returns ok", l{"ok"}.getBool(false), $l)
@@ -195,6 +218,199 @@ proc main() =
                 %*{"name": "projskill", "path": "../../etc/passwd"})
   check("skill_resource refuses traversal",
         not rb{"ok"}.getBool(false), $rb)
+
+  # --- load ledger: a conversation is told it already holds a skill ---------
+  # Delivery is recorded as one store document per (conversation, what was
+  # delivered), so a repeat skill_load stops re-dumping a body the
+  # conversation already has. A store that is down reads as "never
+  # delivered" — the failure direction that costs a duplicate, never a result.
+
+  writeSkill(root / ".agents" / "skills" / "ledgerskill",
+             "ledgerskill", "Ledger fixture skill", "LEDGER-BODY-V1")
+  createDir(root / ".agents" / "skills" / "ledgerskill" / "references")
+  writeFile(root / ".agents" / "skills" / "ledgerskill" / "references" /
+            "note.md", "LEDGER-RESOURCE-V1")
+  let sessA = %*{"session": "conv-ledger-a"}
+  let firstLoad = call(nc, "skills", "skill_load",
+                       %*{"name": "ledgerskill", "__session": sessA})
+  check("first load delivers the body",
+        firstLoad{"ok"}.getBool(false) and
+        firstLoad{"alreadyLoaded"}.getBool(true) == false and
+        firstLoad{"content"}.getStr("").contains("LEDGER-BODY-V1"), $firstLoad)
+  let again = call(nc, "skills", "skill_load",
+                   %*{"name": "ledgerskill", "__session": sessA})
+  check("a repeat load answers 'already loaded' instead of re-dumping",
+        again{"ok"}.getBool(false) and
+        again{"alreadyLoaded"}.getBool(false) and
+        again{"content"}.getStr("") == "" and
+        again{"text"}.getStr("").contains("[already loaded]") and
+        again{"text"}.getStr("").contains("ledgerskill"), $again)
+  check("the already-loaded notice still carries the resources",
+        again{"resourceCount"}.getInt(-1) == 1 and
+        again{"resources"}[0]{"path"}.getStr("") == "references/note.md" and
+        again{"skill"}{"name"}.getStr("") == "ledgerskill", $again)
+  let forced = call(nc, "skills", "skill_load",
+                    %*{"name": "ledgerskill", "force": true,
+                       "__session": sessA})
+  check("force re-delivers a body the conversation already holds",
+        forced{"alreadyLoaded"}.getBool(true) == false and
+        forced{"content"}.getStr("").contains("LEDGER-BODY-V1"), $forced)
+  let otherConv = call(nc, "skills", "skill_load",
+                       %*{"name": "ledgerskill",
+                          "__session": {"session": "conv-ledger-b"}})
+  check("the ledger is per conversation",
+        otherConv{"alreadyLoaded"}.getBool(true) == false and
+        otherConv{"content"}.getStr("").contains("LEDGER-BODY-V1"), $otherConv)
+  writeSkill(root / ".agents" / "skills" / "ledgerskill",
+             "ledgerskill", "Ledger fixture skill", "LEDGER-BODY-V2")
+  let changed = call(nc, "skills", "skill_load",
+                     %*{"name": "ledgerskill", "__session": sessA})
+  check("a skill changed on disk is delivered fresh, not dismissed as loaded",
+        changed{"alreadyLoaded"}.getBool(true) == false and
+        changed{"content"}.getStr("").contains("LEDGER-BODY-V2"), $changed)
+  let rec = call(nc, "store", "get",
+                 %*{"kind": "skill-load", "id": "conv-ledger-a:ledgerskill"},
+                 10_000)
+  check("the ledger record names the skill and its digest",
+        rec{"error"} == nil and
+        rec{"value"}{"skill"}.getStr("") == "ledgerskill" and
+        rec{"value"}{"digest"}.getStr("").len == 40, $rec)
+  let anon = call(nc, "skills", "skill_load", %*{"name": "ledgerskill"})
+  check("a caller with no conversation is never dismissed as already loaded",
+        anon{"alreadyLoaded"}.getBool(true) == false and
+        anon{"content"}.getStr("").contains("LEDGER-BODY-V2"), $anon)
+  # The same ledger covers the second progressive-disclosure pull.
+  let resPath = "references/note.md"
+  let resFirst = call(nc, "skills", "skill_resource",
+                      %*{"name": "ledgerskill", "path": resPath,
+                         "__session": sessA})
+  check("first resource read delivers the file",
+        resFirst{"alreadyLoaded"}.getBool(true) == false and
+        resFirst{"content"}.getStr("") == "LEDGER-RESOURCE-V1", $resFirst)
+  let resAgain = call(nc, "skills", "skill_resource",
+                      %*{"name": "ledgerskill", "path": resPath,
+                         "__session": sessA})
+  check("a repeated resource read answers 'already loaded'",
+        resAgain{"alreadyLoaded"}.getBool(false) and
+        resAgain{"content"}.getStr("") == "" and
+        resAgain{"text"}.getStr("").contains("[already loaded]"), $resAgain)
+  let resOther = call(nc, "skills", "skill_resource",
+                      %*{"name": "ledgerskill", "path": resPath,
+                         "__session": {"session": "conv-ledger-b"}})
+  check("the resource ledger is per conversation too",
+        resOther{"alreadyLoaded"}.getBool(true) == false and
+        resOther{"content"}.getStr("") == "LEDGER-RESOURCE-V1", $resOther)
+  writeFile(root / ".agents" / "skills" / "ledgerskill" / "references" /
+            "note.md", "LEDGER-RESOURCE-V2")
+  let resChanged = call(nc, "skills", "skill_resource",
+                        %*{"name": "ledgerskill", "path": resPath,
+                           "__session": sessA})
+  check("a changed resource file is delivered fresh",
+        resChanged{"alreadyLoaded"}.getBool(true) == false and
+        resChanged{"content"}.getStr("") == "LEDGER-RESOURCE-V2", $resChanged)
+  let resRecord = call(nc, "store", "get",
+                       %*{"kind": "skill-load",
+                          "id": "conv-ledger-a:ledgerskill:" & resPath},
+                       10_000)
+  check("a resource ledger record names its kind and path",
+        resRecord{"error"} == nil and
+        resRecord{"value"}{"kind"}.getStr("") == "resource" and
+        resRecord{"value"}{"path"}.getStr("") == resPath, $resRecord)
+  # The catalogue marks what is already held, so the model can see it BEFORE
+  # asking (and knows a changed body is not one of those).
+  let catA = call(nc, "skills", "skill_list",
+                  %*{"query": "ledgerskill", "__session": sessA})
+  check("skill_list marks a body this conversation already holds",
+        catA{"skills"}[0]{"loaded"}.getBool(false), $catA)
+  writeSkill(root / ".agents" / "skills" / "ledgerskill",
+             "ledgerskill", "Ledger fixture skill", "LEDGER-BODY-V3")
+  let catStale = call(nc, "skills", "skill_list",
+                      %*{"query": "ledgerskill", "__session": sessA})
+  check("skill_list does not mark a body that changed since it was loaded",
+        not catStale{"skills"}[0]{"loaded"}.getBool(true), $catStale)
+  let catOther = call(nc, "skills", "skill_list",
+                      %*{"query": "ledgerskill",
+                         "__session": {"session": "conv-ledger-b"}})
+  check("skill_list marks per conversation",
+        not catOther{"skills"}[0]{"loaded"}.getBool(true), $catOther)
+  let catAnon = call(nc, "skills", "skill_list", %*{"query": "ledgerskill"})
+  check("skill_list without a conversation marks nothing",
+        not catAnon{"skills"}[0]{"loaded"}.getBool(true), $catAnon)
+  let resCat = call(nc, "skills", "skill_resources",
+                    %*{"name": "ledgerskill", "__session": sessA})
+  check("skill_resources marks a file this conversation already read",
+        resCat{"resources"}[0]{"loaded"}.getBool(false), $resCat)
+  removeDir(root / ".agents" / "skills" / "ledgerskill")
+
+  # --- the ledger is swept with the conversation that owns it --------------
+  # A `skill-load` record outlives the load by design, so `conversation_delete`
+  # is the only thing that reclaims it — the same reason `toolintent` and
+  # `toolreceipt` are swept (tests/t_toolintent.nim, t_evidence.nim). Without
+  # the sweep a deleted conversation strands its ledger forever, and a REUSED
+  # conversation id would be told it already holds a body that was never
+  # delivered to it: a wrong answer, not just a leak. `conversation_delete`
+  # lives in core, so this half boots a real harness around the component
+  # rather than the bare one the rest of this suite uses.
+  let sandbox = newCoreSandbox("skills-sweep", ["store", "skills"])
+  defer:
+    if getEnv("NIF_TEST_KEEP") == "1":
+      echo "kept test sandbox: " & sandbox.root
+    else:
+      removeDir(sandbox.root)
+  writeSkill(sandbox.root / ".agents" / "skills" / "sweepskill",
+             "sweepskill", "Sweep fixture skill", "SWEEP-BODY")
+  let (sweepServer, sweepUrl) = startNats()
+  defer: stopServer(sweepServer)
+  var sweepNc = waitConnect(sweepUrl)
+  defer: sweepNc.close()
+  let sweepCore = startComponent(sandbox.sandboxBin("niffler"), sweepUrl,
+    root = sandbox.root,
+    extra = @[("NIF_AUTO_APPROVE", "1")],
+    logFile = sandbox.root / "var" / "test-logs" / "core.log")
+  defer: stopProcess(sweepCore)
+  # Read readiness from core's CATALOG, not from `reg.publish`: a component that
+  # announces before this process subscribes is invisible to waitRegistered
+  # (the helper says so), and `skills` announces within milliseconds.
+  proc inCatalog(name: string, secs = 30): bool =
+    for _ in 0 ..< secs * 5:
+      try:
+        let snap = call(sweepNc, "core", "catalog", %*{"op": "components"},
+                        5_000)
+        if snap{"components"}{name} != nil: return true
+      except CatchableError:
+        discard
+      sleep(200)
+    false
+  doAssert inCatalog("store"), "sandbox store did not register"
+  doAssert inCatalog("skills"), "sandbox skills did not register"
+  const doomed = "conv-sweep-a"
+  let sweepLoad = call(sweepNc, "skills", "skill_load",
+                       %*{"name": "sweepskill",
+                          "__session": {"session": doomed}}, 15_000)
+  check("the doomed conversation is served the body",
+        sweepLoad{"alreadyLoaded"}.getBool(true) == false and
+        sweepLoad{"content"}.getStr("") == "SWEEP-BODY", $sweepLoad)
+  let beforeSweep = call(sweepNc, "store", "list",
+    %*{"kind": "skill-load", "idPrefix": doomed & ":", "limit": 100},
+    10_000)
+  check("a ledger record exists for the doomed conversation",
+        beforeSweep{"items"}.len > 0, $beforeSweep)
+  discard call(sweepNc, "core", "conversation_delete",
+               %*{"sessionId": doomed}, 60_000)
+  let afterSweep = call(sweepNc, "store", "list",
+    %*{"kind": "skill-load", "idPrefix": doomed & ":", "limit": 100},
+    10_000)
+  check("conversation_delete sweeps the skills load ledger",
+        afterSweep{"items"} == nil or afterSweep["items"].len == 0,
+        $afterSweep)
+  # The consequence, not just the absence of a document: a reused id must not
+  # inherit the deleted conversation's dismissals.
+  let reused = call(sweepNc, "skills", "skill_load",
+                    %*{"name": "sweepskill",
+                       "__session": {"session": doomed}}, 15_000)
+  check("a reused conversation id is served the body again, not dismissed",
+        reused{"alreadyLoaded"}.getBool(true) == false and
+        reused{"content"}.getStr("") == "SWEEP-BODY", $reused)
 
   # --- install from a local git repo ----------------------------------------
   let many = call(nc, "skills", "skill_install",
@@ -390,9 +606,14 @@ proc main() =
   if slashDoc{"slash"} != nil and slashDoc{"slash"}.kind == JArray:
     for c in slashDoc{"slash"}:
       byName[c{"name"}.getStr("")] = c
-  check("slash /skills declared and targets skill_list",
-        byName.hasKey("skills") and
-        byName["skills"]{"tool"}.getStr("") == "skill_list", $slashDoc)
+  # /skills is deliberately NOT declared: niffler-tui hosts it as a built-in
+  # (browse, see what is loaded, load one), and a declaration of the SAME name
+  # would be shadowed silently (docs/WIRE.md: built-ins win) — dead weight no
+  # user can see. /skills-install and /skills-remove stay because they ADD a
+  # command line with a required argument and Tab completion that no built-in
+  # provides. The tools are all still registered.
+  check("slash /skills is not declared (the built-in hosts it)",
+        not byName.hasKey("skills"), $slashDoc)
   check("slash /skills-install declared and targets skill_install",
         byName.hasKey("skills-install") and
         byName["skills-install"]{"tool"}.getStr("") == "skill_install",
@@ -400,15 +621,8 @@ proc main() =
   check("slash /skills-remove declared and targets skill_remove",
         byName.hasKey("skills-remove") and
         byName["skills-remove"]{"tool"}.getStr("") == "skill_remove", $slashDoc)
-  # The declared command-line surface a UI renders: /skills takes skill_list's
-  # filters, /skills-install the install switches — global as a bool, so a UI
-  # draws a toggle rather than a text field.
-  var skillParams = newSeq[string]()
-  if byName.hasKey("skills") and byName["skills"]{"params"} != nil:
-    for p in byName["skills"]{"params"}:
-      skillParams.add(p{"name"}.getStr("") & ":" & p{"kind"}.getStr(""))
-  check("/skills carries query and source params",
-        skillParams == @["query:string", "source:enum"], skillParams.join(","))
+  # The declared command-line surface a UI renders: /skills-install the install
+  # switches — global as a bool, so a UI draws a toggle rather than a field.
   var installParams = newSeq[string]()
   if byName.hasKey("skills-install") and byName["skills-install"]{"params"} != nil:
     for p in byName["skills-install"]{"params"}:
@@ -423,25 +637,25 @@ proc main() =
   if slashDoc{"tools"} != nil and slashDoc{"tools"}.kind == JArray:
     for t in slashDoc{"tools"}:
       toolNames.add(t{"name"}.getStr(""))
-  for cmdName in ["skills", "skills-install", "skills-remove"]:
+  for cmdName in ["skills-install", "skills-remove"]:
     check("slash /" & cmdName & " targets a registered tool",
           byName.hasKey(cmdName) and
           byName[cmdName]{"tool"}.getStr("") in toolNames, toolNames.join(","))
+  check("skill_list is still registered (the built-in /skills calls it)",
+        "skill_list" in toolNames, toolNames.join(","))
 
   # The declared command must be invocable the way a UI drives it: build the
-  # target's arguments from the command line and call it. /skills runs the
-  # real discovery path, so a declaration that drifted from its tool's
-  # signature fails here rather than in a UI.
-  let target =
-    if byName.hasKey("skills"): byName["skills"]{"tool"}.getStr("skill_list")
-    else: "skill_list"
+  # target's arguments from the command line and call it. skill_list runs the
+  # real discovery path, so a declaration or a built-in that drifted from its
+  # tool's signature fails here rather than in a UI.
+  let target = "skill_list"
   let invoked = call(nc, "skills", target,
                      %*{"query": "projskill", "source": ""})
   var invokedNames = newSeq[string]()
   if invoked{"skills"} != nil and invoked{"skills"}.kind == JArray:
     for item in invoked{"skills"}:
       invokedNames.add(item{"name"}.getStr(""))
-  check("/skills' target tool answers with the declared filters",
+  check("skill_list answers with the filters a UI would pass",
         invoked{"ok"}.getBool(false) and "projskill" in invokedNames,
         $invoked)
 

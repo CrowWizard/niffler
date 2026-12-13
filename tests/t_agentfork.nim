@@ -280,10 +280,8 @@ proc main() =
         "lastK copied " & $cut{"fork"}{"copied"}.getInt(0) & " vs full " &
         $full{"fork"}{"copied"}.getInt(0))
 
-  # A crash mid-HISTORY (dangling turn NOT at the tail) truncates the fork
-  # at the corruption: the seed is contiguous-from-0, so with dangling
-  # records at the HEAD of a fresh parent, nothing is forkable and the call
-  # fails closed instead of copying an unbalanced prefix.
+  # An interrupted turn at the head does not hide a later finished turn
+  # from a supervised fork.
   var hn = 0
   for d in dangling:
     inc hn
@@ -291,11 +289,98 @@ proc main() =
       %*{"kind": "message",
          "id": "frk-cut2:" & align($hn, 6, '0'), "value": d}, 10_000)
   turn("frk-cut2")            # stage 0: a plain completed turn
-  turn("frk-cut2")            # stage 2: fork the corrupted history
+  turn("frk-cut2")            # stage 2: fork after the interrupted turn
   let headCut = lastTool("frk-cut2")
-  check("a mid-history crash truncates the fork (fail closed)",
-        headCut{"error"}.getStr("").contains("nothing to fork") and
-        headCut{"sessionId"}.getStr("") == "", $headCut)
+  let recovered = headCut{"sessionId"}.getStr("")
+  check("a supervised fork recovers history after a crash",
+        recovered.startsWith("agent-") and
+        headCut{"fork"}{"uptoId"}.getStr("") == "frk-cut2:000006" and
+        headCut{"fork"}{"copied"}.getInt(0) == 4 and
+        msgs(recovered).len > 4 and
+        not ($msgs(recovered)).contains("FRKDANGLING"), $headCut)
+
+  # Worktree incident: good turn, unanswered call, wake after restart,
+  # then a completed investigation. Add a wrong-ID response too: counting
+  # responses alone would incorrectly treat its turn as replayable.
+  let source = "frk-peer-recovery"
+  let records = @[
+    %*{"role": "user", "content": "before the crash"},
+    %*{"role": "assistant", "content": "before reply"},
+    dangling[0].copy(), dangling[1].copy(),
+    %*{"role": "user", "content": "[wake] background work settled"},
+    %*{"role": "assistant", "turnId": "wake", "content": "awake"},
+    dangling[0].copy(), dangling[1].copy(),
+    %*{"role": "tool", "tool_call_id": "wrong-id", "content": "wrong result"},
+    %*{"role": "assistant", "content": "invalid closing reply"},
+    %*{"role": "user", "content": "investigate install"},
+    %*{"role": "assistant", "turnId": "investigation", "content": "INSTALL FINDINGS"}
+  ]
+  for i, record in records:
+    record["conversationId"] = %source
+    let stored = call(nc, "store", "put", %*{"kind": "message",
+      "id": source & ":" & align($(i + 1), 6, '0'), "value": record}, 10_000)
+    check("seed peer recovery fixture", stored{"ok"}.getBool(false), $stored)
+  let resumedPeer = call(nc, "agent", "agent_fork",
+    %*{"source": source, "cwd": root}, 90_000)
+  let resumedPeerId = resumedPeer{"sessionId"}.getStr("")
+  check("peer fork reports the latest source ID and skipped records",
+        resumedPeerId.startsWith("conv-") and
+        resumedPeer{"fork"}{"uptoId"}.getStr("") == source & ":000012" and
+        resumedPeer{"fork"}{"copied"}.getInt(-1) == 6 and
+        resumedPeer{"fork"}{"skipped"}.getInt(-1) == 6, $resumedPeer)
+  if resumedPeerId.len > 0:
+    var texts: seq[string]
+    for message in msgs(resumedPeerId):
+      texts.add(message{"value"}{"content"}.getStr(""))
+    check("peer contains only completed replayable turns, in order",
+          texts == @["before the crash", "before reply",
+                     "[wake] background work settled", "awake",
+                     "investigate install", "INSTALL FINDINGS"], $texts)
+    check("parent still holds the original interrupted history",
+          msgs(source).len == records.len and
+          ($msgs(source)).contains("FRKDANGLING"))
+
+  # A turn that ended CANCELLED has no closing assistant record, so its block
+  # never closes. The next turn's first assistant then hits the turnId boundary
+  # while pointing at a user record the scan had already passed — which used to
+  # skip that turn's own opening message AND everything after it, so one
+  # cancelled turn made the rest of the transcript unforkable. Measured on a live
+  # conversation: 244 records and several completed turns yielded ZERO blocks,
+  # and `/worktree add --fork` created its tree and then refused with "nothing to
+  # fork" — the half-done state the worktree command must not produce.
+  block cancelledTurnDoesNotPoisonTheRest:
+    let source = "frk-cancelled"
+    let records = @[
+      %*{"role": "user", "content": "first ask"},
+      # the cancelled turn: a call, its result, and no closing assistant record
+      %*{"role": "assistant", "turnId": "t1", "content": "",
+         "tool_calls": %*[{"id": "c1", "type": "function",
+                            "function": {"name": "bash",
+                                         "arguments": "{\"command\":\"true\"}"}}]},
+      %*{"role": "tool", "tool_call_id": "c1", "turnId": "t1",
+         "content": "ERROR: cancelled by request"},
+      # the next turn: complete, and the only thing there is to fork
+      %*{"role": "user", "content": "CANCELLED FINDINGS"},
+      %*{"role": "assistant", "turnId": "t2", "content": "ANSWERED"}
+    ]
+    for i, record in records:
+      record["conversationId"] = %source
+      let stored = call(nc, "store", "put", %*{"kind": "message",
+        "id": source & ":" & align($(i + 1), 6, '0'), "value": record}, 10_000)
+      check("seed cancelled-turn fixture", stored{"ok"}.getBool(false), $stored)
+    let afterCancel = call(nc, "agent", "agent_fork",
+      %*{"source": source, "cwd": root}, 90_000)
+    let afterCancelId = afterCancel{"sessionId"}.getStr("")
+    check("a fork after a cancelled turn is not refused as empty",
+          afterCancelId.len > 0, $afterCancel)
+    if afterCancelId.len > 0:
+      var texts: seq[string]
+      for message in msgs(afterCancelId):
+        texts.add(message{"value"}{"content"}.getStr(""))
+      # The cancelled turn is excluded (its call is unbalanced) and the
+      # completed one is copied — in order, with nothing else.
+      check("the cancelled turn is excluded but later turns survive",
+            texts == @["CANCELLED FINDINGS", "ANSWERED"], $texts)
 
   # =========================================================================
   # 4. fail-closed budgets (frk-main stage 8 = maxChars, 10 = fork+session)
